@@ -57,7 +57,7 @@ function clearLive(message) {
   $('audioDetail').textContent = '等待新的服务状态';
   $('eventDetail').textContent = '历史事件见下方记录';
   $('strumState').textContent = '等待新鲜画面';
-  $('strumDetail').textContent = '右手食指尖的 STRUM 圆圈用于拨弦';
+  $('strumDetail').textContent = '右手大拇指尖的 STRUM 圆圈用于拨弦';
   $('selectHand').replaceChildren();
   $('record').disabled = true;
   for (const id of ['modeChord','modeMelody','tonic']) $(id).disabled = true;
@@ -92,9 +92,24 @@ function renderTable() {
   }).join('') : '<tr><td colspan="9">当前无手部节点</td></tr>';
 }
 
+function boardReason(board) {
+  const reason = (board.reason || '').replace(/^hold_expired: /, '');
+  const labels = {
+    missing_or_too_small_markers:'标记未识别或太小：靠近镜头并露出标记',
+    single_marker_extrapolation:'只剩一枚有效标记：请露出至少两枚分散的标记',
+    insufficient_spatial_coverage:'可见标记过于集中：请露出另一侧标记',
+    inconsistent_correspondences_or_reprojection:'标记拟合不一致：避免遮住角点，检查是否共面',
+    unstable_or_extreme_perspective:'板面透视不稳定：减少倾斜并露出更多标记',
+    implausible_transform_jump:'板面位置突跳：请稍作停留',
+    duplicate_registered_ids:'标记 ID 重复：同一画面使用不同 ID',
+  };
+  return labels[reason] || reason || '等待可靠定位';
+}
+
 function chordMessage(data) {
   const state = data.interaction || {};
-  if (state.selection_valid) return '已选中 · 右手食指可扫弦';
+  if (state.selection_reason === 'selection_temporarily_held') return '短时保留选音 · 可继续拨弦';
+  if (state.selection_valid) return '已选中 · 右手大拇指向下拨弦';
   const reason = state.selection_reason || state.reason;
   const messages = {
     board_or_service_unavailable: '板面定位未就绪 · 请让至少两枚标记清晰可见',
@@ -130,7 +145,7 @@ function renderStrum(data) {
     selection_not_ready:'左手还未选定音',
     right_hand_missing:'未识别到右手',
     right_hand_unreliable:'右手识别不稳定',
-    outside_strum_zone:'右手食指离拨弦区过远',
+    outside_strum_zone:'右手大拇指离拨弦区过远',
     invalid_region_projection:'拨弦坐标暂不可用',
     strum_identity_changed:'右手跟踪变化 · 请重新扫弦',
     strum_motion_outlier:'右手坐标跳变 · 已忽略',
@@ -138,10 +153,14 @@ function renderStrum(data) {
     strum_too_slow:'跨线速度不足',
     strum_cooldown:'短暂冷却 · 避免重复发声',
     strum_triggered:'已触发拨弦',
+    strum_upstroke_rearmed:'上拨已复位 · 下拨才发声',
+    strum_waiting_reacquisition:'短时丢手 · 等待轨迹接续',
     strum_waiting_crossing:'已准备 · 请跨过中线',
-    strum_waiting_start_side:'先把食指放到中线一侧',
+    strum_waiting_start_side:'先把大拇指放到中线一侧',
   };
-  $('strumState').textContent = messages[state.strum_reason] || '等待右手扫弦';
+  $('strumState').textContent = state.strum_reason === 'board_or_service_unavailable'
+    ? '灰色 · 暂停发声 · '+boardReason(data.instrument || {})
+    : messages[state.strum_reason] || '等待右手扫弦';
   const side = {above:'上侧',below:'下侧',crossing:'中线缓冲带',unarmed:'尚未准备'}[state.strum_state] || '尚未准备';
   $('strumDetail').textContent = side+' · '+(state.strum_point_uv ? (state.strum_in_region ? '指尖在框内' : '指尖在框外') : '未取得指尖位置')+' · 左手保持所选区间';
 }
@@ -162,9 +181,9 @@ function render(data) {
   $('totalMs').textContent = fmt(data.vision_total_ms);
   $('chord').textContent = interaction.selected_label ? interaction.selected_degree+' · '+prettyNote(interaction.selected_label) : '—';
   $('chordState').textContent = chordMessage(data);
-  $('boardState').textContent = ({valid:'VALID · 已定位', degraded:'DEGRADED · 暂停演奏', held:'HELD · 暂停演奏', lost:'LOST · 等待标记'})[board.status] || '等待定位';
+  $('boardState').textContent = ({valid:'VALID · 已定位', degraded:'DEGRADED · 暂停演奏', predicted:'预测维持 · 可演奏（短时遮挡）', held:'HELD · 暂停演奏', lost:'LOST · 等待标记'})[board.status] || '等待定位';
   $('markerState').textContent = (board.pose_quality?.visible_marker_count ?? 0)+' / '+(board.required_ids?.length ?? 0)+' MARKERS · IDs '+(board.visible_ids || []).join(', ');
-  $('qualityReason').textContent = board.reason || (board.board_id ? '板面：'+board.board_id : '');
+  $('qualityReason').textContent = board.reason ? boardReason(board) : (board.board_id ? '板面：'+board.board_id : '');
   $('poseQuality').textContent = JSON.stringify(board.pose_quality || {}, null, 2);
   $('audioState').textContent = ({ready:'输出流就绪', mock:'MOCK · 无实际声音', disabled:'已关闭', error:'ERROR · 输出不可用', closed:'已关闭'})[data.audio_status] || '初始化中';
   $('audioDetail').textContent = audio.error || (audio.backend || '—')+' · 已消费 '+(audio.played_events || 0)+' · 队列 '+(audio.queue_depth || 0)+' · 丢弃 '+(audio.dropped_events || 0);
@@ -174,7 +193,7 @@ function render(data) {
   $('events').innerHTML = recent.length ? recent.slice(-6).reverse().map(e=>'<li><span>#'+e.event_id+' '+(e.direction === 'down' ? '↓' : '↑')+' '+escapeText(prettyNote(e.label || e.chord))+' · '+(e.mode === 'melody' ? '单音' : '和弦')+'</span><span>VEL '+e.velocity+' / F'+e.source_frame_id+'</span></li>').join('') : '<li>尚无扫弦事件</li>';
   const voices = data.performance?.voices || [];
   $('chordStrip').innerHTML = voices.map(v=>'<div class="chord-chip '+(interaction.selection_valid && v.degree === interaction.selected_degree ? 'active' : '')+'">'+escapeText(prettyNote(v.label))+'<small>'+v.degree+' 级</small></div>').join('');
-  $('hands').textContent = data.hands.map(h=>(h.handedness === 'Left' ? '左手 / 选音' : '右手 / 扫弦')+' #'+h.track_id+' · '+fmt(h.confidence*100, 0)+'%').join('　') || '等待双手进入画面';
+  $('hands').textContent = data.hands.map(h=>(h.handedness === 'Left' ? '左手 / 选音' : '右手 / 扫弦')+' #'+h.track_id+' · '+fmt(h.confidence*100, 0)+'%'+(h.tracking_method === 'optical_flow' ? ' · 短时视觉跟踪' : '')).join('　') || '等待双手进入画面';
   $('error').textContent = [data.error, audio.error, data.recording_error, data.layout_error].filter(Boolean).join(' · ');
   $('record').textContent = data.recording ? '停止录制' : '开始录制';
   $('record').disabled = !running && !data.recording;

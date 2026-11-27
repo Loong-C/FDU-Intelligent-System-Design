@@ -13,7 +13,7 @@
 <div class="section-label"><span>01 / 实时演奏</span><span id="frameInfo">等待画面</span></div>
 <div class="stage"><img id="video" alt="同帧手部骨架、Marker 和乐器区域叠加画面"><div id="waiting" class="waiting"><span class="eyebrow">MOTIONMUSE</span><h2>等待画面</h2><p id="waitMessage">启动本地服务后，将贴有标记的刚性平板放入画面。</p></div></div>
 <div class="metrics"><div><small>处理速度</small><strong id="fps">—</strong><span>FPS</span></div><div><small>手部推理</small><strong id="latency">—</strong><span>ms</span></div><div><small>板面定位</small><strong id="arucoMs">—</strong><span>ms</span></div><div><small>视觉合计</small><strong id="totalMs">—</strong><span>ms</span></div></div>
-<div class="chord-strip" id="chordStrip" aria-label="选音识别状态"></div><p class="hint">将左手食指尖的 SELECT 圆圈移入画面中的 1 / 2 / 3 / 4 / 5 / 6 / 7 区域，停留约 100 ms。右手食指用于扫弦；板子暂时遮挡时暂停演奏。</p>
+<div class="chord-strip" id="chordStrip" aria-label="选音识别状态"></div><p class="hint">将左手食指尖的 SELECT 圆圈移入画面中的 1 / 2 / 3 / 4 / 5 / 6 / 7 区域，停留约 100 ms。右手大拇指向下拨弦发声，向上只复位；板子暂时遮挡时暂停演奏。</p>
 </div>
 <aside class="console">
 <div class="section-label"><span>02 / 演奏控制台</span><span class="live-dot"></span></div>
@@ -25,7 +25,7 @@
 <div class="readout"><span>乐器定位</span><strong id="boardState">LOST</strong><small id="markerState">0 / 4 MARKERS</small></div>
 <div class="readout"><span>音频输出</span><strong id="audioState">初始化中</strong><small id="audioDetail">等待本地音频后端</small></div>
 <div class="readout"><span>最近扫弦</span><strong id="event">—</strong><small id="eventDetail">等待新事件</small></div>
-<div class="readout"><span>拨弦判定 · 右手食指尖</span><strong id="strumState">等待检测</strong><small id="strumDetail">让 STRUM 圆圈从中线一侧扫到另一侧</small></div>
+<div class="readout"><span>拨弦判定 · 右手大拇指尖</span><strong id="strumState">等待检测</strong><small id="strumDetail">让 STRUM 圆圈从中线上方拨到下方；上拨只复位</small></div>
 <div class="hands" id="hands">等待手部</div>
 <label class="hint"><input id="recordVideo" type="checkbox"> 实验采集：同时保存原始图像</label>
 <div class="controls"><button id="record">开始录制</button><button id="stop" class="secondary">停止服务</button></div>

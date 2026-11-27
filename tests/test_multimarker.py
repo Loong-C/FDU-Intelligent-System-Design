@@ -11,6 +11,22 @@ from tests.plane_fixtures import six_marker_board, render_board, DEFAULT_INVERSE
 
 
 class MultiMarkerTests(unittest.TestCase):
+    def test_coverage_is_independent_of_drawn_region_outline(self):
+        board = six_marker_board()
+        expanded = BoardDefinition('expanded', board.markers,
+                                   outline_uv=[[-4, -4], [4, -4], [4, 4], [-4, 4]])
+        image = render_board(board, visible=[4, 7])
+        original = ArucoBoardTracker(board=board).process(image, 1.)
+        result = ArucoBoardTracker(board=expanded).process(image, 1.)
+        self.assertEqual(original['status'], 'valid')
+        self.assertEqual(result['status'], 'valid', result)
+        self.assertAlmostEqual(original['pose_quality']['coverage_ratio'],
+                               result['pose_quality']['coverage_ratio'])
+        single = ArucoBoardTracker(board=expanded).process(render_board(board, visible=[4]), 1.)
+        self.assertNotEqual(single['status'], 'valid')
+        missing = ArucoBoardTracker(board=expanded).process(render_board(board, visible=[]), 1.)
+        self.assertEqual(missing['status'], 'lost')
+
     def test_rotated_free_layout_perspective_and_rigid_motion(self):
         board = six_marker_board()
         points = [[.25, .5], [.8, .6], [-.05, .3], [1.2, .5]]

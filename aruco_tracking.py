@@ -109,6 +109,7 @@ from board_definition import BoardDefinition
 @dataclass(frozen=True)
 class TrackingConfig:
     hold_s: float = .25
+    prediction_s: float = 0.
     ransac_px: float = 3.
     max_rmse_px: float = 2.
     min_inlier_ratio: float = .8
@@ -122,7 +123,7 @@ class TrackingConfig:
     recovery_s: float = .10
 
     def __post_init__(self):
-        if not all(np.isfinite(v) and (v >= 0 if k == 'hold_s' else v > 0) for k, v in vars(self).items()):
+        if not all(np.isfinite(v) and (v >= 0 if k in ('hold_s', 'prediction_s') else v > 0) for k, v in vars(self).items()):
             raise ValueError('Tracking thresholds must be finite and positive')
         if self.min_inlier_ratio > 1 or self.min_coverage > 1 or self.min_spread_ratio > 1:
             raise ValueError('Tracking ratios must not exceed 1')
@@ -295,7 +296,9 @@ class ArucoBoardTracker:
                         raise ValueError('unstable_or_extreme_perspective')
                     eig = np.linalg.eigvalsh(np.cov(uv[mask].T))
                     spread = float(np.sqrt(max(0, eig[0])/max(eig[-1], 1e-12)))
-                    coverage = min(1., _hull_area(uv[mask])/max(_hull_area(support), 1e-12))
+                    # Coverage uses registered markers and the canonical unit reference plane.
+                    # A drawn performance region must not change marker visibility quality.
+                    coverage = min(1., _hull_area(uv[mask])/max(_hull_area(np.vstack([board.points, BOARD_UV])), 1e-12))
                     q.update(reprojection_rmse_px=rmse, coverage_ratio=coverage, spread_ratio=spread,
                              normalized_condition=condition)
                     reason = None
@@ -334,13 +337,38 @@ class ArucoBoardTracker:
             if H is None and self.last_valid_mono_time is not None:
                 age = now-self.last_valid_mono_time
                 q['age_s'] = age
-                if age <= c.hold_s:
+                if age <= max(c.hold_s, c.prediction_s):
                     q['status'] = 'held'
                     H, inverse = self.last_valid_H, self.last_valid_inverse
                 else:
                     self.last_valid_H = self.last_valid_inverse = self.last_valid_mono_time = None
                     self.pending = None
                     reason = 'hold_expired: '+reason
+        # Never refresh the reliable timestamp from a predicted pose.
+        recoverable = ('missing_or_too_small_markers', 'single_marker_extrapolation',
+                       'insufficient_spatial_coverage', 'unstable_or_extreme_perspective')
+        if (q['status'] != 'valid' and not hard_failure and reason in recoverable and
+                self.last_valid_mono_time is not None and
+                0 <= now-self.last_valid_mono_time <= c.prediction_s and c.prediction_s > 0):
+            predicted = self.last_valid_inverse.copy()
+            acceptable = True
+            if usable:
+                keys = sorted(usable)
+                known = np.concatenate([board.markers[k]['corners_uv'] for k in keys])
+                observed = np.concatenate([usable[k] for k in keys])
+                expected = project(known, predicted)
+                if expected is None:
+                    acceptable = False
+                else:
+                    delta = observed-expected
+                    shift = np.median(delta, axis=0)
+                    acceptable = (np.linalg.norm(shift) <= .1*np.hypot(*raw_frame.shape[:2]) and
+                                  np.sqrt(np.mean(np.sum((delta-shift)**2, axis=1))) <= c.ransac_px)
+                    predicted = np.array([[1., 0., shift[0]], [0., 1., shift[1]], [0., 0., 1.]]) @ predicted
+            if acceptable:
+                inverse, H = predicted, np.linalg.inv(predicted)
+                q.update(status='predicted', age_s=now-self.last_valid_mono_time,
+                         prediction_method='recent_pose_visible_marker_translation')
         q['reason'] = reason
         return dict(status=q['status'], reason=reason, dictionary=board.dictionary, board_id=board.board_id,
                     tracking_mode='registered_corners', required_ids=sorted(board.markers), visible_ids=sorted(counts),
