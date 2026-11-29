@@ -1,5 +1,6 @@
 """OpenCV Zoo inference and a reusable, JSON-compatible landmark contract."""
 from pathlib import Path
+from hand_continuity import HandContinuity
 import sys
 import time
 import cv2 as cv
@@ -21,12 +22,13 @@ EDGES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
 
 
 class HandTracker:
-    def __init__(self, palm_threshold=0.6, hand_threshold=0.8, max_hands=2, mirror=True):
+    def __init__(self, palm_threshold=0.6, hand_threshold=0.8, max_hands=2, mirror=True, continuity_s=0.):
         self.palm = MPPalmDet(str(ROOT / 'models/palm_detection_mediapipe_2023feb.onnx'),
                               scoreThreshold=palm_threshold, nmsThreshold=0.3)
         self.pose = MPHandPose(str(ROOT / 'models/handpose_estimation_mediapipe_2023feb.onnx'),
                                confThreshold=hand_threshold)
         self.max_hands, self.mirror = max_hands, mirror
+        self.continuity = HandContinuity(continuity_s) if continuity_s > 0 else None
         self.tracks, self.next_id, self.frame_id = {}, 1, 0
 
     def process(self, bgr, timestamp=None):
@@ -67,6 +69,8 @@ class HandTracker:
             })
         # Short-lived spatial IDs are independent of the left/right prediction.
         now = time.monotonic()
+        if self.continuity is not None:
+            hands = self.continuity.update(frame, hands, now)[:self.max_hands]
         self.tracks = {k: v for k, v in self.tracks.items() if now - v[1] < 0.5}
         pairs = sorted((float(np.linalg.norm(np.array(h['landmarks_normalized'][0][:2]) - pos)), i, tid)
                        for i, h in enumerate(hands) for tid, (pos, _) in self.tracks.items())
