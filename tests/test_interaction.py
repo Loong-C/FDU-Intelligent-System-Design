@@ -138,7 +138,7 @@ class InteractionTests(unittest.TestCase):
             self.arm()
             p = packet(.15, right=(.78, .65))
             if kind == 'nan':
-                p['hands'][1]['landmarks_instrument_uv'][8][0] = float('nan')
+                p['hands'][1]['landmarks_instrument_uv'][self.logic.config.strum_node][0] = float('nan')
             elif kind == 'low':
                 p['hands'][0]['confidence'] = .1
             elif kind == 'duplicate':
@@ -146,7 +146,7 @@ class InteractionTests(unittest.TestCase):
             elif kind == 'switch':
                 p['hands'][0]['handedness'], p['hands'][1]['handedness'] = 'Right', 'Left'
             else:
-                p['hands'][1]['landmarks_instrument_uv'][8][1] = .85
+                p['hands'][1]['landmarks_instrument_uv'][self.logic.config.strum_node][1] = .85
             self.now = .15
             state, events = self.logic.process(p)
             self.assertEqual(events, [], kind)

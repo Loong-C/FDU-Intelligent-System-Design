@@ -133,7 +133,7 @@ class Service:
             except ValueError as exc:
                 self.layout_error = str(exc)
             layout = InstrumentLayout(flip_u=self.args.layout == 'flip-u', preset=preset)
-            tracking_data = {}
+            tracking_data = {'prediction_s': .30} if not self.args.demo else {}
             if self.args.tracking_config:
                 with open(self.args.tracking_config, encoding='utf-8') as file:
                     tracking_data.update(json.load(file))
@@ -148,7 +148,7 @@ class Service:
                 frame = board_image()
                 self.backend_name = 'synthetic'
             else:
-                tracker = HandTracker(self.args.palm_threshold, self.args.hand_threshold, mirror=not self.args.no_mirror)
+                tracker = HandTracker(self.args.palm_threshold, self.args.hand_threshold, mirror=not self.args.no_mirror, continuity_s=.18)
                 cap, frame = open_camera(self.index, self.camera_name, self.args.backend,
                                          self.args.width, self.args.height, self.args.gstreamer, self.args.video)
                 self.backend_name = cap.getBackendName()
@@ -210,6 +210,10 @@ class Service:
 
     def interaction_config(self, preset):
         data = dict(preset.interaction)
+        if not self.args.demo:
+            data.setdefault('selection_grace_s', .18)
+            data.setdefault('downstroke_only', True)
+            data.setdefault('strum_gap_s', .15)
         if self.args.interaction_config:
             with open(self.args.interaction_config, encoding='utf-8') as file:
                 data.update(json.load(file))

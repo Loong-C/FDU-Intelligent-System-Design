@@ -182,7 +182,7 @@ def fuse_hands(packet, instrument):
         available = hand['landmarks_instrument_uv'] is not None
         hand['projection_available'] = available
         hand['projection_status'] = instrument.get('status', 'unavailable') if available else 'unavailable'
-        hand['interaction_eligible'] = available and instrument.get('status') == 'valid'
+        hand['interaction_eligible'] = available and instrument.get('status') in ('valid', 'predicted')
     packet.update(schema_version=3, instrument=instrument)
 
 
@@ -193,7 +193,7 @@ def legacy_packet(packet):
     for hand in result.get('hands', []):
         hand['projection_status'] = 'valid' if hand.get('landmarks_instrument_uv') is not None else 'unavailable'
     instrument = result.get('instrument', {})
-    if instrument.get('status') == 'degraded':
+    if instrument.get('status') in ('degraded', 'predicted'):
         instrument['status'] = 'held'
     return result
 

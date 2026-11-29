@@ -77,7 +77,7 @@ def annotate_instrument(display, packet, layout):
             continue
         active = ((name == str(state.get('selected_degree')) or name == state.get('current_chord'))
                   and state.get('selection_valid', state.get('chord_valid')))
-        color = muted if board['status'] != 'valid' else amber if active else green
+        color = muted if board['status'] not in ('valid', 'predicted') else amber if active else green
         cv.fillPoly(tint, [integer_points(points)], color)
     canvas = cv.addWeighted(tint, .22, canvas, .78, 0)
     for name, points in shapes.items():
@@ -86,7 +86,7 @@ def annotate_instrument(display, packet, layout):
         polygon = integer_points(points)
         active = ((name == str(state.get('selected_degree')) or name == state.get('current_chord'))
                   and state.get('selection_valid', state.get('chord_valid')))
-        color = muted if board['status'] != 'valid' else amber if active or name in ('strum', 'axis') else green
+        color = muted if board['status'] not in ('valid', 'predicted') else amber if active or name in ('strum', 'axis') else green
         cv.polylines(canvas, [polygon], name != 'axis', color, 2, cv.LINE_AA)
         if name in layout.preset.regions:
             voice = next((v for v in packet.get('performance', {}).get('voices', []) if str(v['degree']) == name), None)
