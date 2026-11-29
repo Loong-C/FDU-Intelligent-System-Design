@@ -148,7 +148,9 @@ class Service:
                 frame = board_image()
                 self.backend_name = 'synthetic'
             else:
-                tracker = HandTracker(self.args.palm_threshold, self.args.hand_threshold, mirror=not self.args.no_mirror, continuity_s=.18)
+                tracker = HandTracker(self.args.palm_threshold, self.args.hand_threshold,
+                                      mirror=not self.args.no_mirror, continuity_s=.18,
+                                      confidence_min=config.confidence_min, handedness_min=config.handedness_min)
                 cap, frame = open_camera(self.index, self.camera_name, self.args.backend,
                                          self.args.width, self.args.height, self.args.gstreamer, self.args.video)
                 self.backend_name = cap.getBackendName()
@@ -156,7 +158,7 @@ class Service:
             device = self.args.audio_device
             device = int(device) if device and device.isdigit() else device
             backend = MockAudioBackend() if audio_mode in ('mock', 'off') else SoundDeviceBackend(device)
-            self.audio = AudioEngine(backend, enabled=audio_mode != 'off')
+            self.audio = AudioEngine(backend, enabled=audio_mode != 'off', max_source_age_s=config.max_age_s)
             self.pipeline = PerceptionPipeline(hands=tracker, board=board_tracker, layout=layout, audio=self.audio,
                                                logic=InstrumentLogic(layout, config))
             previous, fps, failed = time.perf_counter(), 0., 0
@@ -178,9 +180,9 @@ class Service:
                 captured, mono = time.time(), monotonic_s()
                 with self.pipeline_lock:
                     self.calibrating = self.calibration.active()
-                    display, packet = self.pipeline.process(frame, captured, mono, interaction_enabled=not self.calibrating and not self.layout_error)
-                    if self.layout_error:
-                        packet['interaction'] = self.pipeline.logic.invalidate('layout_requires_calibration')
+                    display, packet = self.pipeline.process(
+                        frame, captured, mono, interaction_enabled=not self.calibrating and not self.layout_error,
+                        invalidation_reason='layout_requires_calibration' if self.layout_error else 'calibration_in_progress')
                     packet.setdefault('source', 'video' if self.args.video else 'camera')
                     if audio_mode == 'mock' and self.audio.status == 'mock':
                         backend.pump()
@@ -214,6 +216,7 @@ class Service:
             data.setdefault('selection_grace_s', .18)
             data.setdefault('downstroke_only', True)
             data.setdefault('strum_gap_s', .15)
+            data.setdefault('adaptive_grace', True)
         if self.args.interaction_config:
             with open(self.args.interaction_config, encoding='utf-8') as file:
                 data.update(json.load(file))
@@ -264,6 +267,10 @@ class Service:
                     config = self.interaction_config(preset)
                     self.pipeline.layout = self.pipeline.logic.layout = layout
                     self.pipeline.logic.config = config
+                    if isinstance(self.pipeline.hands, HandTracker):
+                        self.pipeline.hands.set_confidence_thresholds(config.confidence_min, config.handedness_min)
+                    if self.audio is not None:
+                        self.audio.max_source_age_s = config.max_age_s
                     self.layout_error = None
                     if hasattr(self.pipeline.hands, 'layout'):
                         self.pipeline.hands.layout = layout

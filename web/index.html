@@ -26,6 +26,7 @@
 <div class="readout"><span>音频输出</span><strong id="audioState">初始化中</strong><small id="audioDetail">等待本地音频后端</small></div>
 <div class="readout"><span>最近扫弦</span><strong id="event">—</strong><small id="eventDetail">等待新事件</small></div>
 <div class="readout"><span>拨弦判定 · 右手大拇指尖</span><strong id="strumState">等待检测</strong><small id="strumDetail">让 STRUM 圆圈从中线上方拨到下方；上拨只复位</small></div>
+<div class="readout"><span>最近诊断 · 每条至少保留 2 秒</span><strong id="diagnosticResult">等待拨弦</strong><small id="diagnosticCounts">识别 0 · 已播放 0 · 丢弃 0</small><small id="diagnosticReasons">受阻采样按帧累计</small></div>
 <div class="hands" id="hands">等待手部</div>
 <label class="hint"><input id="recordVideo" type="checkbox"> 实验采集：同时保存原始图像</label>
 <div class="controls"><button id="record">开始录制</button><button id="stop" class="secondary">停止服务</button></div>
@@ -41,6 +42,7 @@
 </section>
 <details id="debug"><summary>调试面板 <span>21 点坐标 · 局部三维投影 · 原始 API</span></summary><div class="debug-body">
 <pre id="poseQuality" aria-label="定位质量"></pre>
+<details><summary>拨弦诊断记录与采样计数</summary><pre id="diagnosticData"></pre></details>
 <div class="debug-head"><label>手部 <select id="selectHand" aria-label="选择手部"></select></label><a href="/api/landmarks" target="_blank" rel="noopener">查看完整 JSON ↗</a></div>
 <canvas id="world" width="800" height="300" aria-label="手部局部坐标 XY 和 XZ 投影"></canvas>
 <p class="hint">模型局部三维估计；不是摄像机或板面全局坐标。灰色板面表示短时保持，禁止发声。</p>

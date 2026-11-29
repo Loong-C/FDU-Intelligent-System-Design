@@ -6,7 +6,7 @@ from unittest.mock import patch
 import cv2 as cv
 import numpy as np
 from aruco_tracking import ArucoBoardTracker
-from instrument_logic import InstrumentLogic
+from instrument_logic import InstrumentLogic, InteractionConfig
 from pipeline import PerceptionPipeline
 from recording import Recorder
 from replay import replay_recording, json_lines, analyze_packets
@@ -15,6 +15,57 @@ from tests.helpers import packet
 
 
 class RecordingReplayTests(unittest.TestCase):
+    def replay_downstroke(self, config, *, legacy=False, miss_right=False):
+        tracker = SyntheticHandTracker()
+        track = tracker.process
+
+        def scripted_hands(raw, timestamp):
+            display, packet = track(raw, timestamp)
+            if miss_right and packet['frame_id'] == 6:
+                packet['hands'] = [h for h in packet['hands'] if h['handedness'] != 'Right']
+            return display, packet
+
+        now = [1.]
+        logic = InstrumentLogic(config=config, clock=lambda: now[0])
+        pipeline = PerceptionPipeline(hands=tracker, logic=logic)
+        raw = board_image()
+        original = []
+        with tempfile.TemporaryDirectory() as root:
+            recorder = Recorder(root, raw_frames=True)
+            try:
+                with patch.object(tracker, 'process', side_effect=scripted_hands):
+                    for i in range(8):
+                        now[0] = 1 + i*.125
+                        _, packet = pipeline.process(raw, 1000 + i*.085, now[0])
+                        original.extend(packet['events'])
+                        settings = pipeline.configuration()
+                        if legacy:
+                            del settings['interaction']['min_velocity']
+                            del settings['interaction']['adaptive_grace']
+                        self.assertTrue(recorder.submit(packet, raw, settings))
+            finally:
+                recorder.close()
+            self.assertIsNone(recorder.error)
+            output = Path(root)/'replay.jsonl'
+            report = replay_recording(recorder.folder, output)
+            self.assertEqual(report['audio']['played_events'], 1)
+            replayed = [event for p in json_lines(output) for event in p['events']]
+        self.assertEqual(replayed, original)
+        self.assertEqual([event['direction'] for event in replayed], ['down'])
+        return replayed[0]
+
+    def test_old_recording_keeps_velocity_mapping_without_a_floor_setting(self):
+        event = self.replay_downstroke(InteractionConfig(min_velocity=1, full_velocity_speed=12.),
+                                       legacy=True)
+        self.assertLess(event['velocity'], InteractionConfig().min_velocity)
+
+    def test_recorded_adaptive_grace_bridges_one_low_fps_dropout_on_replay(self):
+        config = InteractionConfig(adaptive_grace=True, downstroke_only=True, strum_gap_s=.15,
+                                   selection_grace_s=.18, min_velocity=57, full_velocity_speed=12.)
+        event = self.replay_downstroke(config, miss_right=True)
+        self.assertEqual(event['source_frame_id'], 7)
+        self.assertGreaterEqual(event['velocity'], config.min_velocity)
+
     def test_lossless_alignment_replay_states_clock_and_mock_audio(self):
         with tempfile.TemporaryDirectory() as root:
             now = [100000.]

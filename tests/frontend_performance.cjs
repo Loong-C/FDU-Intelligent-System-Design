@@ -66,7 +66,12 @@ async function dashboard() {
     await element('modeMelody').onclick();
     assert.equal(element('tonic').disabled, true);
   };
-  return {element, enqueue, poll, switchToMelody};
+  const diagnostics = (data, now) => {
+    sandbox.diagnosticPacket = data;
+    sandbox.diagnosticNow = now;
+    vm.runInContext('Date.now = () => diagnosticNow; renderStrum(diagnosticPacket)', sandbox);
+  };
+  return {element, enqueue, poll, switchToMelody, diagnostics};
 }
 
 test('live frames and controls update together after a performance change', async () => {
@@ -129,4 +134,24 @@ test('a recording response updates recording status without replacing live frame
   await poll(newFrame);
   assert.equal(element('video').src, 'data:image/jpeg;base64,first-42');
   assert.equal(element('modeMelody').attributes.get('aria-pressed'), 'true');
+});
+
+test('diagnostic result persists for two seconds and clears on service restart', async () => {
+  const {element, diagnostics} = await dashboard();
+  const frame = (id, reason, instance = 'first') => ({
+    service_instance_id:instance, interaction:{strum_reason:reason},
+    diagnostics:{generated_events:1, reason_frames:{right_hand_missing:5},
+      recent_results:[{frame_id:id, reason}]},
+    audio:{played_events:1, dropped_events:0},
+  });
+  diagnostics(frame(1, 'right_hand_missing'), 10000);
+  assert.match(element('diagnosticResult').textContent, /未识别到右手/);
+  diagnostics(frame(2, 'strum_triggered'), 10100);
+  assert.match(element('diagnosticResult').textContent, /未识别到右手/);
+  diagnostics(frame(2, 'strum_triggered'), 12000);
+  assert.match(element('diagnosticResult').textContent, /已触发拨弦/);
+  assert.match(element('diagnosticCounts').textContent, /识别 1 · 已播放 1 · 丢弃 0/);
+  assert.match(element('diagnosticReasons').textContent, /5 帧/);
+  diagnostics(frame(1, 'selection_not_ready', 'second'), 12100);
+  assert.match(element('diagnosticResult').textContent, /左手还未选定音/);
 });

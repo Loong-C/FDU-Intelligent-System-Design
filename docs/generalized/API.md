@@ -26,11 +26,32 @@ Directed-line normal is (-dy, dx), normalized in UV. Positive crossing is down.
 The `flip-u` compatibility transform reflects regions and this normal together.
 
 Optional `chord_frame` and `strum_frame` are convex four-corner polygons in plane
-UV, ordered as local (0,0)/(1,0)/(1,1)/(0,1). When present, chord margins and strum
-distance/speed/jump thresholds use the corresponding region-local unit square.
+UV, ordered as local (0,0)/(1,0)/(1,1)/(0,1). When present, chord margins and musical
+strum speed use the corresponding region-local unit square. With trajectory
+strumming enabled, anomalous jumps and maximum speed are checked in board UV.
 Published landmarks and display polygons remain in board UV. Legacy presets
 without these fields retain their original UV units. The compatibility field
 `strum_speed_uv_s` uses region units/s when `strum_frame` is supplied.
+
+Live services enable `InteractionConfig.adaptive_grace`. Its effective selection
+and strum grace periods use the greater of the configured base and 2.5 times the
+median of the last ten valid frame intervals, capped at 0.30 seconds. A base of
+zero disables the corresponding grace. Library defaults and historical recordings
+without this option use fixed windows. `min_velocity` defaults to 48, with values
+from 1 through 127. Replay defaults missing historical `min_velocity` to 1.
+
+Event `timestamp_monotonic_s` is the confirmation time. The additive
+`source_timestamp_monotonic_s` identifies the confirming frame's capture time and
+`crossing_timestamp_monotonic_s` estimates the finite-axis crossing time. Audio
+checks source freshness separately from time spent in its queue. Audio snapshots
+add `drop_reasons`, `source_to_callback_ms_p50/p95`, and `queue_wait_ms_p50/p95`.
+
+Packets add `diagnostics` containing `generated_events`, `reason_frames`, the last
+12 significant `recent_results`, `frame_interval_s`, and both effective grace
+periods. Reason counts measure samples, not human attempts. Recordings preserve
+these fields plus `hand_tracking` configuration for ONNX replay. Optical flow
+publishes `landmark_xy_valid` for 21 image points and marks cached model depth and
+world coordinates with `depth_current=false` and `world_landmarks_current=false`.
 
 New presets use **schema_version 2** with `preset_id`, exactly seven `degree_regions`
 (string keys `"1"` through `"7"`), required convex `selection_frame`, `strum`, `axis`,

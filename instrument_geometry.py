@@ -136,22 +136,25 @@ class InstrumentLayout:
         return (self._strum_polygon is not None and
                 signed_distance(self.strum_motion_point(point), self._strum_polygon) >= -margin-1e-8)
 
-    def strum_path_crosses(self, first, second):
-        """Does the observed segment intersect the finite strum axis inside its region?"""
+    def strum_crossing_fraction(self, first, second):
+        """Fraction along the sampled board-space path at its finite-axis intersection."""
         if self._strum_polygon is None:
-            return False
-        p, q = self.strum_motion_point(first), self.strum_motion_point(second)
+            return None
+        p, q = np.asarray(self.local(first)), np.asarray(self.local(second))
         if not np.isfinite([p, q]).all():
-            return False
-        a, b = self._axis
+            return None
+        a, b = np.asarray(self.preset.axis)
         cross = lambda u, v: float(u[0]*v[1]-u[1]*v[0])
         denominator = cross(q-p, b-a)
         if abs(denominator) < 1e-10:
-            return False
+            return None
         t, u = cross(a-p, b-a)/denominator, cross(a-p, q-p)/denominator
-        if not (0 <= t <= 1 and 0 <= u <= 1):
-            return False
-        return signed_distance(p+t*(q-p), self._strum_polygon) >= -1e-8
+        if not (0 <= t <= 1 and 0 <= u <= 1) or signed_distance(p+t*(q-p), self.preset.strum) < -1e-8:
+            return None
+        return t
+
+    def strum_path_crosses(self, first, second):
+        return self.strum_crossing_fraction(first, second) is not None
 
     def strum_coordinate(self, point):
         """Signed distance along the directed axis normal; .5 keeps v-threshold compatibility."""

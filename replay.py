@@ -14,6 +14,7 @@ from board_definition import BoardDefinition
 from hand_tracking import HandTracker
 from instrument_geometry import InstrumentLayout, fuse_hands
 from instrument_logic import InstrumentLogic, InteractionConfig
+from interaction_diagnostics import InteractionDiagnostics
 from instrument_preset import InstrumentPreset
 from music import Performance
 
@@ -46,6 +47,7 @@ def replay_recording(directory, output, board_override=None, preset_override=Non
     first_time = previous_time = previous_id = None
     wall_start = time.monotonic()
     states, frames, missing, events = Counter(), 0, [], []
+    diagnostics = InteractionDiagnostics()
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
         with output.open('x', encoding='utf-8') as stream:
@@ -94,8 +96,11 @@ def replay_recording(directory, output, board_override=None, preset_override=Non
                         if preset_override is None:
                             interaction.setdefault('strum_path_enabled', False)
                             interaction.setdefault('selection_margin_fraction', None)
+                            interaction.setdefault('min_velocity', 1)
                         logic = InstrumentLogic(layout, InteractionConfig(**interaction), clock=lambda: clock[0], performance=performance)
                         logic.event_id = last_event_id
+                        audio.max_source_age_s = logic.config.max_age_s
+                        hand_tracker = None
                         spatial_config = spatial
                     else:
                         logic.set_performance(performance)
@@ -107,11 +112,15 @@ def replay_recording(directory, output, board_override=None, preset_override=Non
                 started = time.perf_counter()
                 if rerun_hands:
                     if hand_tracker is None or hand_tracker.mirror != original['mirrored']:
-                        hand_tracker = HandTracker(mirror=original['mirrored'])
-                    _, packet = hand_tracker.process(raw, original['timestamp_unix_s'])
+                        hand_settings = dict(config.get('hand_tracking') or {})
+                        hand_tracker = HandTracker(mirror=original['mirrored'], **hand_settings)
+                    _, packet = hand_tracker.process(raw, original['timestamp_unix_s'], timestamp_monotonic_s=clock[0])
                     packet['frame_id'] = original['frame_id']
                 else:
                     packet = deepcopy(original)
+                    for hand in packet['hands']:
+                        if 'last_observed_monotonic_s' in hand:
+                            hand['last_observed_monotonic_s'] += 1.-first_time
                 instrument = tracker.process(raw, clock[0])
                 instrument['source_frame_id'] = original['frame_id']
                 fuse_hands(packet, instrument)
@@ -132,6 +141,7 @@ def replay_recording(directory, output, board_override=None, preset_override=Non
                     backend.pump()
                 packet['audio'] = audio.snapshot()
                 packet['audio_status'] = packet['audio']['status']
+                packet['diagnostics'] = diagnostics.update(packet)
                 packet.pop('recent_events', None)
                 stream.write(json.dumps(packet, allow_nan=False)+'\n')
                 states[instrument['status']] += 1

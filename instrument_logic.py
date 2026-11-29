@@ -2,9 +2,10 @@
 
 Four-chord/strum concept references SMF-an/MotionMuse; implementation is new.
 """
+from collections import deque
 from dataclasses import dataclass
 import math
-import time
+from statistics import median
 import numpy as np
 from instrument_geometry import InstrumentLayout
 from music import Performance, LEGACY_DEGREES, LEGACY_NOTES
@@ -34,6 +35,8 @@ class InteractionConfig:
     strum_path_enabled: bool = True
     strum_tracking_margin: float = .35
     selection_margin_fraction: float | None = .05
+    adaptive_grace: bool = False
+    min_velocity: int = 48
 
     def __post_init__(self):
         values = [v for v in vars(self).values() if isinstance(v, (float, int))]
@@ -46,8 +49,10 @@ class InteractionConfig:
                 not 0 <= self.chord_margin < .07 or not 0 <= self.confidence_min <= 1 or
                 not 0 <= self.handedness_min <= 1 or self.full_velocity_speed <= self.min_speed_uv_s):
             raise ValueError('Invalid interaction thresholds')
-        if not 0 <= self.selection_grace_s <= .3 or not 0 <= self.strum_gap_s <= .25:
+        if not 0 <= self.selection_grace_s <= .3 or not 0 <= self.strum_gap_s <= .3:
             raise ValueError('Invalid temporal grace')
+        if type(self.adaptive_grace) is not bool or type(self.min_velocity) is not int or not 1 <= self.min_velocity <= 127:
+            raise ValueError('Invalid adaptive grace or MIDI velocity floor')
         if type(self.downstroke_only) is not bool:
             raise ValueError('downstroke_only must be boolean')
         if not self.chord_nodes or any(i not in range(21) for i in self.chord_nodes) or self.strum_node not in range(21):
@@ -64,6 +69,8 @@ class InstrumentLogic:
         self.performance = performance or Performance()
         self.event_id = 0
         self.last_frame = self.last_time = None
+        self.frame_intervals = deque(maxlen=10)
+        self.frame_interval_s = None
         self.last_event_time = -math.inf
         self.current_chord = None
         self.roles = {}
@@ -72,15 +79,15 @@ class InstrumentLogic:
     def _reset_strum(self):
         self.previous = self.anchor = None
         self.axis_side = None
-        self.axis_contact = False
-        self.crossed_axis = False
+        self.axis_contact_time = None
+        self.crossing_time = None
         self.strum_missing = False
         self.strum_state = 'unarmed'
 
     def _reset(self):
         self.candidate = self.candidate_since = self.left_track = None
         self.chord_valid = False
-        self.last_selection_time = None
+        self.last_selection_time = self.selection_ready_at = None
         self.chord_point_uv = self.chord_reason = None
         self.chord_dwell_progress = 0.
         self.strum_point_uv = self.strum_point_local = self.strum_reason = None
@@ -120,6 +127,9 @@ class InstrumentLogic:
                 'chord_dwell_progress': self.chord_dwell_progress,
                 'strum_point_uv': self.strum_point_uv, 'strum_point_local': self.strum_point_local,
                 'strum_in_region': self.strum_in_region, 'downstroke_only': self.config.downstroke_only,
+                'frame_interval_s': self.frame_interval_s,
+                'effective_selection_grace_s': self._grace(self.config.selection_grace_s),
+                'effective_strum_gap_s': self._grace(self.config.strum_gap_s),
                 'strum_reason': self.strum_reason or reason or ('strum_waiting_crossing' if self.anchor else 'strum_waiting_start_side'),
                 'strum_state': self.strum_state, 'last_event_id': self.event_id,
                 'reason': reason, 'strum_speed_uv_s': speed}
@@ -128,6 +138,11 @@ class InstrumentLogic:
         self._reset()
         self.roles = {}
         return self._state(reason)
+
+    def _grace(self, base):
+        if not base or not self.config.adaptive_grace or self.frame_interval_s is None:
+            return base
+        return min(.30, max(base, 2.5 * self.frame_interval_s))
 
     def _point(self, hand, nodes):
         if hand is None:
@@ -138,6 +153,10 @@ class InstrumentLogic:
             confidence = float(hand['confidence'])
             handedness = float(hand.get('handedness_score', 1.))
             uv = np.asarray(hand['landmarks_instrument_uv'], dtype=np.float64)
+            if 'landmark_xy_valid' in hand:
+                valid = np.asarray(hand['landmark_xy_valid'])
+                if valid.shape != (21,) or valid.dtype != np.bool_ or not valid[list(nodes)].all():
+                    return None
             if (not math.isfinite(confidence) or confidence < self.config.confidence_min or
                     not math.isfinite(handedness) or handedness < self.config.handedness_min or
                     uv.shape != (21, 2) or not np.isfinite(uv).all()):
@@ -182,31 +201,33 @@ class InstrumentLogic:
         self.chord_dwell_progress = min(1., max(0., (now - self.candidate_since) / self.config.chord_dwell_s))
         if self.candidate_since is not None and now - self.candidate_since >= self.config.chord_dwell_s - 1e-9:
             self.current_chord, self.chord_valid = detected, True
+            self.selection_ready_at = self.candidate_since + self.config.chord_dwell_s
             self.chord_reason, self.chord_dwell_progress = 'selected', 1.
 
     def _side(self, v):
         return 'above' if v <= self.config.above_v else 'below' if v >= self.config.below_v else 'crossing'
 
-    def _observe_strum_axis(self, coordinate, crossed):
+    def _observe_strum_axis(self, coordinate, crossing_time):
         if coordinate == .5:
-            self.axis_contact = self.axis_contact or crossed
+            if self.axis_contact_time is None:
+                self.axis_contact_time = crossing_time
             return
         side = coordinate > .5
         if self.axis_side is not None and side != self.axis_side:
             # The latest change of side must cross the finite axis. A return across
             # the axis before reaching the opposite threshold undoes an earlier sweep.
-            self.crossed_axis = crossed or self.axis_contact
+            self.crossing_time = self.axis_contact_time if self.axis_contact_time is not None else crossing_time
         self.axis_side = side
-        self.axis_contact = False
+        self.axis_contact_time = None
 
     def process(self, perception_packet):
         p, c = perception_packet, self.config
         self.strum_point_uv = self.strum_point_local = self.strum_reason = None
         self.strum_in_region = False
         try:
-            now, frame, age = float(p['timestamp_monotonic_s']), p['frame_id'], self.clock()
+            now, frame, received = float(p['timestamp_monotonic_s']), p['frame_id'], self.clock()
             valid_time = (math.isfinite(now) and isinstance(frame, int) and
-                          -.01 <= age - now <= c.max_age_s and
+                          -.01 <= received - now <= c.max_age_s and
                           (self.last_time is None or now > self.last_time) and
                           (self.last_frame is None or frame > self.last_frame))
         except (KeyError, TypeError, ValueError):
@@ -214,17 +235,24 @@ class InstrumentLogic:
         if not valid_time:
             self._reset()
             return self._state('stale_or_out_of_order_frame'), []
-        gap = self.last_time is not None and now - self.last_time > c.max_gap_s
+        if self.last_time is not None:
+            interval = now - self.last_time
+            if interval > c.max_gap_s:
+                self._reset()
+                self.frame_intervals.clear()
+                self.frame_interval_s = None
+            else:
+                self.frame_intervals.append(interval)
+                self.frame_interval_s = median(self.frame_intervals)
         self.last_frame, self.last_time = frame, now
-        if gap:
-            self._reset()
         if p.get('status') != 'running' or p.get('instrument', {}).get('status') not in ('valid', 'predicted'):
             self._reset()
             return self._state('board_or_service_unavailable'), []
         hands = p.get('hands', [])
         roles = [h.get('handedness') for h in hands]
         ids = [h.get('track_id') for h in hands]
-        if (any(role not in ('Left', 'Right') for role in roles) or len(set(roles)) != len(roles) or
+        if (any(hand.get('tracking_identity_conflict') for hand in hands) or
+                any(role not in ('Left', 'Right') for role in roles) or len(set(roles)) != len(roles) or
                 any(not isinstance(tid, int) for tid in ids) or len(set(ids)) != len(ids)):
             self._reset()
             self.roles = {}
@@ -236,16 +264,18 @@ class InstrumentLogic:
             return self._state('hand_identity_changed'), []
         self.roles = new_roles
         by_role = dict(zip(roles, hands))
+        selection_grace = self._grace(c.selection_grace_s)
+        strum_gap = self._grace(c.strum_gap_s)
         if (self.chord_reason == 'selection_temporarily_held' and
-                now - self.last_selection_time > c.selection_grace_s):
+                now - self.last_selection_time > selection_grace + 1e-9):
             self._reset()
         previous_selection = self.chord_valid
         previous_track = self.left_track
         self._chord(by_role.get('Left'), now)
         if self.chord_valid:
             self.last_selection_time = now
-        elif (previous_selection and self.last_selection_time is not None and c.selection_grace_s > 0 and
-              now-self.last_selection_time <= c.selection_grace_s and
+        elif (previous_selection and self.last_selection_time is not None and selection_grace > 0 and
+              now-self.last_selection_time <= selection_grace + 1e-9 and
               self.chord_reason in ('left_hand_missing', 'left_hand_unreliable', 'chord_boundary') and
               (by_role.get('Left') is None or by_role['Left'].get('track_id') == previous_track)):
             self.chord_valid = True
@@ -258,25 +288,35 @@ class InstrumentLogic:
             local_point = self.layout.strum_motion_point(point)
             self.strum_point_local = local_point.tolist() if np.isfinite(local_point).all() else None
             self.strum_in_region = self.layout.in_strum_band(point)
-        if not self.chord_valid or point is None:
+        observe_during_dwell = c.strum_path_enabled and self.chord_reason == 'dwelling'
+        if not self.chord_valid:
+            self.strum_reason = 'selection_not_ready'
+        if (not self.chord_valid and not observe_during_dwell) or point is None:
             self.strum_reason = ('selection_not_ready' if not self.chord_valid else
                                  'right_hand_missing' if right is None else 'right_hand_unreliable')
-            if (self.chord_valid and point is None and self.previous is not None and
-                    c.strum_gap_s > 0 and now-self.previous[1] <= c.strum_gap_s):
+            if point is None and right is not None and self.previous is not None and right['track_id'] != self.previous[2]:
+                self._reset_strum()
+                self.strum_reason = 'strum_identity_changed'
+                return self._state('strum_track_changed_or_jump'), []
+            if ((self.chord_valid or observe_during_dwell) and point is None and self.previous is not None and
+                    strum_gap > 0 and now-self.previous[1] <= strum_gap + 1e-9):
                 self.strum_missing = True
                 self.strum_reason = 'strum_waiting_reacquisition'
                 return self._state(), []
             self._reset_strum()
             return self._state('fresh_chord_and_strum_hand_required'), []
-        if self.strum_missing and self.previous is not None and now-self.previous[1] > c.strum_gap_s:
+        if self.strum_missing and self.previous is not None and now-self.previous[1] > strum_gap + 1e-9:
             self._reset_strum()
+        # Only an observed dropout may span multiple otherwise fresh frame intervals.
+        max_segment_s = strum_gap if self.strum_missing else c.max_gap_s
         self.strum_missing = False
         in_zone = (self.layout.in_strum_tracking_zone(point, c.strum_tracking_margin) if c.strum_path_enabled
                    else self.strum_in_region)
         if not in_zone:
             self.strum_reason = 'outside_strum_zone'
-            self._reset_strum()
-            return self._state('fresh_chord_and_strum_hand_required'), []
+            if not c.strum_path_enabled:
+                self._reset_strum()
+                return self._state('fresh_chord_and_strum_hand_required'), []
         coordinate = self.layout.strum_coordinate(point)
         board_point = point.copy()
         point = self.layout.strum_motion_point(point)
@@ -287,30 +327,38 @@ class InstrumentLogic:
         previous = self.previous
         self.previous = (point, now, tid, board_point)
         if previous is None:
-            self._observe_strum_axis(coordinate, False)
+            self._observe_strum_axis(coordinate, None)
             if side != 'crossing':
                 self.anchor = (side, coordinate, now, board_point)
             self.strum_state = side if self.anchor else 'unarmed'
             return self._state(), []
-        distance = float(np.linalg.norm(point - previous[0]))
+        distance = float(np.linalg.norm(board_point - previous[3]) if c.strum_path_enabled
+                         else np.linalg.norm(point - previous[0]))
         dt = now - previous[1]
-        crossed = c.strum_path_enabled and self.layout.strum_path_crosses(previous[3], board_point)
-        if tid != previous[2] or dt > c.max_gap_s or (distance > c.max_jump_uv and not crossed) or distance / dt > c.max_speed_uv_s:
-            self.strum_reason = 'strum_identity_changed' if tid != previous[2] else 'strum_motion_outlier'
+        fraction = self.layout.strum_crossing_fraction(previous[3], board_point) if c.strum_path_enabled else None
+        if (tid != previous[2] or dt > max_segment_s + 1e-9 or
+                (distance > c.max_jump_uv and fraction is None) or distance / dt > c.max_speed_uv_s):
+            if tid != previous[2]:
+                self.strum_reason = 'strum_identity_changed'
+            elif in_zone or fraction is not None:
+                self.strum_reason = 'strum_motion_outlier'
             self._reset_strum()
             return self._state('strum_track_changed_or_jump'), []
-        self._observe_strum_axis(coordinate, crossed)
+        self._observe_strum_axis(coordinate, previous[1] + dt*fraction if fraction is not None else None)
         self.strum_state = side
         if side == 'crossing':
             return self._state(), []
         anchor = self.anchor
         self.anchor = (side, coordinate, now, board_point)
         if anchor is None or side == anchor[0]:
-            self.crossed_axis = False
+            self.crossing_time = None
             return self._state(), []
-        crossed_axis, self.crossed_axis = self.crossed_axis, False
-        if c.strum_path_enabled and not crossed_axis:
-            self.strum_reason = 'strum_missed_axis'
+        crossing_time, self.crossing_time = self.crossing_time, None
+        if c.strum_path_enabled and crossing_time is None:
+            self.strum_reason = 'strum_missed_axis' if in_zone else 'outside_strum_zone'
+            return self._state(), []
+        if not self.chord_valid or (crossing_time is not None and crossing_time < self.selection_ready_at - 1e-9):
+            self.strum_reason = 'selection_not_ready'
             return self._state(), []
         if c.downstroke_only and side == 'above':
             self.strum_reason = 'strum_upstroke_rearmed'
@@ -319,15 +367,17 @@ class InstrumentLogic:
         if speed < c.min_speed_uv_s or now - self.last_event_time < c.cooldown_s - 1e-9:
             self.strum_reason = 'strum_too_slow' if speed < c.min_speed_uv_s else 'strum_cooldown'
             return self._state('slow_crossing_or_cooldown', speed), []
-        # Linear speed mapping: min_speed->1, full_velocity_speed->127, clipped.
-        velocity = int(np.clip(round(1 + 126 * (speed - c.min_speed_uv_s) /
+        velocity = int(np.clip(round(c.min_velocity + (127-c.min_velocity) * (speed - c.min_speed_uv_s) /
                                      (c.full_velocity_speed - c.min_speed_uv_s)), 1, 127))
         self.event_id += 1
         self.last_event_time = now
         self.strum_reason = 'strum_triggered'
-        event = {'event_id': self.event_id, 'source_frame_id': frame, 'timestamp_monotonic_s': now,
+        event = {'event_id': self.event_id, 'source_frame_id': frame, 'timestamp_monotonic_s': self.clock(),
+                 'source_timestamp_monotonic_s': now,
                  'direction': 'down' if side == 'below' else 'up', 'velocity': velocity,
                  **self.selection(self.current_chord), 'mode': self.performance.mode,
                  'tonic': self.performance.tonic, 'duration_ms': 900,
                  'performance_revision': self.performance.revision}
+        if crossing_time is not None:
+            event['crossing_timestamp_monotonic_s'] = crossing_time
         return self._state(speed=speed), [event]
