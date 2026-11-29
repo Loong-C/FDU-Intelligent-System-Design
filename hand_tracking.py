@@ -54,29 +54,40 @@ class HandTracker:
         roles = [h['handedness'] for h in hands]
         conflicts = self.continuity.conflicted_roles if self.continuity is not None else set()
         blocked = conflicts.union(role for role in roles if roles.count(role) > 1)
-        for role in blocked:
-            updated.pop(role, None)
+        observations, reliable_roles, opposite_matches = [], set(), set()
         for hand in hands:
             role = hand['handedness']
-            if role in blocked:
-                hand['tracking_identity_conflict'] = True
             points = palm_points(hand, 'landmarks_normalized')
             distances = {key: np.sqrt(np.mean(np.sum((points-track[1])**2, axis=1)))
                          for key, track in previous.items()}
             own = distances.get(role, float('inf'))
             other = min((d for key, d in distances.items() if key != role), default=float('inf'))
+            trusted = reliable(hand, self.confidence_min, self.handedness_min)
+            observations.append((hand, role, points, own, other, trusted))
+            if trusted:
+                reliable_roles.add(role)
+                if hand.get('tracking_method') != 'optical_flow' and other < .05 and other+.01 < own:
+                    opposite_matches.add(role)
+        # A lone relabelled palm or a reciprocal swap invalidates the gesture. Two distinct hands
+        # moving close together can put one palm near the other's old position without a swap.
+        if opposite_matches and opposite_matches == reliable_roles:
+            blocked.update(('Left', 'Right'))
+            if self.continuity is not None:
+                self.continuity.conflicted_roles.update(blocked)
+                self.continuity.previous.clear()
+        for role in blocked:
+            updated.pop(role, None)
+        for hand, role, points, own, other, trusted in observations:
+            if role in blocked:
+                hand['tracking_identity_conflict'] = True
             if role not in blocked and own < .2 and own+.01 < other:
                 track_id = previous[role][0]
             else:
                 track_id = self.next_id
                 self.next_id += 1
             hand['track_id'] = track_id
-            if role not in blocked and reliable(hand, self.confidence_min, self.handedness_min):
+            if role not in blocked and trusted:
                 updated[role] = (track_id, points, now)
-                # A lone model observation on the old opposite palm cannot bridge an identity change.
-                for old_role, distance in distances.items():
-                    if old_role not in roles and distance < .05 and distance+.01 < own:
-                        updated.pop(old_role, None)
         self.tracks = updated
 
     def process(self, bgr, timestamp=None, timestamp_monotonic_s=None):

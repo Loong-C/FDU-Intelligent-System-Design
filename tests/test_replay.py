@@ -6,12 +6,20 @@ from unittest.mock import patch
 import cv2 as cv
 import numpy as np
 from aruco_tracking import ArucoBoardTracker
+from board_calibration import region_preset
+from instrument_geometry import InstrumentLayout
 from instrument_logic import InstrumentLogic, InteractionConfig
 from pipeline import PerceptionPipeline
 from recording import Recorder
 from replay import replay_recording, json_lines, analyze_packets
 from synthetic_input import SyntheticHandTracker, board_image
 from tests.helpers import packet
+
+
+def remove_new_interaction_settings(settings):
+    for key in ('min_velocity', 'adaptive_grace', 'selection_latch', 'selection_reacquire_s',
+                'strum_motion_space', 'max_jump_image_diag', 'max_speed_image_diag_s', 'max_board_shift_image_diag'):
+        del settings['interaction'][key]
 
 
 class RecordingReplayTests(unittest.TestCase):
@@ -42,10 +50,7 @@ class RecordingReplayTests(unittest.TestCase):
                         original.extend(packet['events'])
                         settings = pipeline.configuration()
                         if legacy:
-                            del settings['interaction']['min_velocity']
-                            del settings['interaction']['adaptive_grace']
-                            del settings['interaction']['selection_latch']
-                            del settings['interaction']['selection_reacquire_s']
+                            remove_new_interaction_settings(settings)
                         self.assertTrue(recorder.submit(packet, raw, settings))
             finally:
                 recorder.close()
@@ -62,6 +67,37 @@ class RecordingReplayTests(unittest.TestCase):
         event = self.replay_downstroke(InteractionConfig(min_velocity=1, full_velocity_speed=12.),
                                        legacy=True)
         self.assertLess(event['velocity'], InteractionConfig().min_velocity)
+
+    def test_recorded_legacy_trajectory_rules_and_explicit_preset_override(self):
+        selection = np.array([[0., 0.], [.2, 0.], [.2, .2], [0., .2]])
+        preset = region_preset('narrow', selection, selection + [.4, 0.])
+        settings = PerceptionPipeline(hands=SyntheticHandTracker(), layout=InstrumentLayout(preset=preset)).configuration()
+        remove_new_interaction_settings(settings)
+        # Three sweeps: too fast in region units, started outside the zone,
+        # and started before the left-hand dwell completed.
+        samples = [(0., .15), (.11, .15), (.13, .85),
+                   (1., -.4), (1.11, -.4), (1.23, .8),
+                   (2., .2), (2.08, .24), (2.15, .8)]
+        raw = board_image()
+
+        def camera_point(u, v):
+            return ((89.5 + 460*u)/640, (89.5 + 300*v)/480)
+
+        with tempfile.TemporaryDirectory() as root:
+            recorder = Recorder(root, raw_frames=True)
+            try:
+                for i, (t, y) in enumerate(samples, 1):
+                    p = packet(1.+t, frame_id=i, left=camera_point(.014, .1), right=camera_point(.5, .2*y))
+                    self.assertTrue(recorder.submit(p, raw, settings))
+            finally:
+                recorder.close()
+            self.assertIsNone(recorder.error)
+            for name, override, expected in [('historical', None, []), ('override', preset, [3, 6, 9])]:
+                with self.subTest(name=name):
+                    output = Path(root) / (name+'.jsonl')
+                    replay_recording(recorder.folder, output, preset_override=override)
+                    actual = [p['frame_id'] for p in json_lines(output) if p['events']]
+                    self.assertEqual(actual, expected)
 
     def test_recorded_adaptive_grace_bridges_one_low_fps_dropout_on_replay(self):
         config = InteractionConfig(adaptive_grace=True, downstroke_only=True, strum_gap_s=.15,

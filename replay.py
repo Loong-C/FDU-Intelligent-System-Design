@@ -93,11 +93,16 @@ def replay_recording(directory, output, board_override=None, preset_override=Non
                             tracker.restore_state(original['tracking_previous_state'], 1.-first_time)
                         last_event_id = logic.event_id if logic is not None else 0
                         interaction = dict(config['interaction'] if preset_override is None else preset.interaction)
+                        # Recorders snapshot every interaction setting. The original
+                        # trajectory implementation predates the velocity floor.
+                        legacy_strum = (preset_override is None and 'min_velocity' not in interaction and
+                                        'strum_motion_space' not in interaction)
                         if preset_override is None:
                             interaction.setdefault('strum_path_enabled', False)
                             interaction.setdefault('selection_margin_fraction', None)
                             interaction.setdefault('min_velocity', 1)
-                        logic = InstrumentLogic(layout, InteractionConfig(**interaction), clock=lambda: clock[0], performance=performance)
+                        logic = InstrumentLogic(layout, InteractionConfig(**interaction), clock=lambda: clock[0],
+                                                performance=performance, legacy_strum=legacy_strum)
                         logic.event_id = last_event_id
                         audio.max_source_age_s = logic.config.max_age_s
                         hand_tracker = None

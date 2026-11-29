@@ -85,9 +85,16 @@ class SelectionObservation:
     confirmed: bool
 
 
+@dataclass(frozen=True)
+class AxisCrossing:
+    time: float
+    selection: str | None
+
+
 class InstrumentLogic:
-    def __init__(self, layout=None, config=None, clock=monotonic_s, performance=None):
+    def __init__(self, layout=None, config=None, clock=monotonic_s, performance=None, *, legacy_strum=False):
         self.layout, self.config, self.clock = layout or InstrumentLayout(), config or InteractionConfig(), clock
+        self.legacy_strum = legacy_strum
         self.performance = performance or Performance()
         self.event_id = 0
         self.last_frame = self.last_time = None
@@ -101,8 +108,8 @@ class InstrumentLogic:
     def _reset_strum(self):
         self.previous = self.anchor = None
         self.axis_side = None
-        self.axis_contact_time = None
-        self.crossing_time = None
+        self.axis_contact = None
+        self.crossing = None
         self.strum_missing = False
         self.strum_state = 'unarmed'
 
@@ -110,6 +117,7 @@ class InstrumentLogic:
         if self.config.selection_latch:
             self.current_chord = None
         self.selection_memory = selection_memory
+        self.selection_changes = deque()
         self.candidate = self.candidate_since = self.left_track = None
         self.chord_valid = False
         self.last_selection_time = self.selection_ready_at = None
@@ -265,8 +273,7 @@ class InstrumentLogic:
         self.chord_reason = 'dwelling'
         self.chord_dwell_progress = min(1., max(0., (now - self.candidate_since) / self.config.chord_dwell_s))
         if self.candidate_since is not None and now - self.candidate_since >= self.config.chord_dwell_s - 1e-9:
-            self.current_chord, self.chord_valid = detected, True
-            self.selection_ready_at = now if resume else self.candidate_since + self.config.chord_dwell_s
+            self._confirm_selection(detected, now if resume else self.candidate_since + self.config.chord_dwell_s)
             self.chord_reason, self.chord_dwell_progress = 'selected', 1.
         self._remember_selection(now)
 
@@ -283,12 +290,17 @@ class InstrumentLogic:
         if elapsed < self.config.chord_dwell_s - 1e-9:
             self.chord_reason = 'selection_releasing' if detected is None else 'selection_changing'
             return
-        self.current_chord = detected
-        self.chord_valid = detected is not None
-        self.selection_ready_at = self.candidate_since + self.config.chord_dwell_s if self.chord_valid else None
+        self._confirm_selection(detected, self.candidate_since + self.config.chord_dwell_s)
         self.chord_reason = 'selected' if self.chord_valid else 'outside_chord_regions'
         self.chord_dwell_progress = 1. if self.chord_valid else 0.
         self.candidate_since = None
+
+    def _confirm_selection(self, key, effective_time):
+        self.current_chord = key
+        self.chord_valid = key is not None
+        self.selection_ready_at = effective_time if self.chord_valid else None
+        if self.config.selection_latch:
+            self.selection_changes.append((effective_time, key))
 
     def _reacquire_window(self, observation):
         if self.config.selection_latch:
@@ -311,17 +323,22 @@ class InstrumentLogic:
         return 'above' if v <= self.config.above_v else 'below' if v >= self.config.below_v else 'crossing'
 
     def _observe_strum_axis(self, coordinate, crossing_time):
+        crossing = None
+        if crossing_time is not None:
+            key = next((key for since, key in reversed(self.selection_changes)
+                        if since <= crossing_time + 1e-9), None)
+            crossing = AxisCrossing(crossing_time, key)
         if coordinate == .5:
-            if self.axis_contact_time is None:
-                self.axis_contact_time = crossing_time
+            if self.axis_contact is None:
+                self.axis_contact = crossing
             return
         side = coordinate > .5
         if self.axis_side is not None and side != self.axis_side:
             # The latest change of side must cross the finite axis. A return across
             # the axis before reaching the opposite threshold undoes an earlier sweep.
-            self.crossing_time = self.axis_contact_time if self.axis_contact_time is not None else crossing_time
+            self.crossing = self.axis_contact or crossing
         self.axis_side = side
-        self.axis_contact_time = None
+        self.axis_contact = None
 
     def process(self, perception_packet):
         p, c = perception_packet, self.config
@@ -375,6 +392,11 @@ class InstrumentLogic:
         previous_selection = self.chord_valid
         previous_track = self.left_track
         self._chord(by_role.get('Left'), now)
+        # The next right-hand segment may straddle several left-hand observations.
+        # Keep its starting selection and any changes since that sample.
+        segment_start = self.previous[1] if self.previous is not None else now
+        while len(self.selection_changes) > 1 and self.selection_changes[1][0] <= segment_start:
+            self.selection_changes.popleft()
         if self.chord_reason == 'selected':
             self.last_selection_time = now
         elif (not c.selection_latch and previous_selection and self.last_selection_time is not None and selection_grace > 0 and
@@ -429,17 +451,25 @@ class InstrumentLogic:
             local_point = self.layout.strum_motion_point(point)
             self.strum_point_local = local_point.tolist() if np.isfinite(local_point).all() else None
             self.strum_in_region = self.layout.in_strum_band(point)
-        observe_during_dwell = c.strum_path_enabled and self.chord_reason == 'dwelling'
+        # Earlier recordings measured motion in the strum region and armed only
+        # after selection, with both endpoints inside the tracking zone.
+        expanded_path = c.strum_path_enabled and not self.legacy_strum
+        observe_during_dwell = expanded_path and self.chord_reason == 'dwelling'
+        finishing_latched_strum = c.selection_latch and self.previous is not None and (
+            self.axis_contact is not None or self.crossing is not None or
+            any(key is not None for _, key in self.selection_changes))
+        can_track = self.chord_valid or observe_during_dwell or finishing_latched_strum
         if not self.chord_valid:
             self.strum_reason = 'selection_not_ready'
-        if (not self.chord_valid and not observe_during_dwell) or point is None:
+        if not can_track or point is None:
             self.strum_reason = ('selection_not_ready' if not self.chord_valid else
                                  'right_hand_missing' if right is None else 'right_hand_unreliable')
-            if point is None and right is not None and self.previous is not None and right['track_id'] != self.previous[2]:
+            if (not self.legacy_strum and point is None and right is not None and
+                    self.previous is not None and right['track_id'] != self.previous[2]):
                 self._reset_strum()
                 self.strum_reason = 'strum_identity_changed'
                 return self._state('strum_track_changed_or_jump'), []
-            if ((self.chord_valid or observe_during_dwell) and point is None and self.previous is not None and
+            if (can_track and point is None and self.previous is not None and
                     strum_gap > 0 and now-self.previous[1] <= strum_gap + 1e-9):
                 self.strum_missing = True
                 self.strum_reason = 'strum_waiting_reacquisition'
@@ -449,13 +479,13 @@ class InstrumentLogic:
         if self.strum_missing and self.previous is not None and now-self.previous[1] > strum_gap + 1e-9:
             self._reset_strum()
         # Only an observed dropout may span multiple otherwise fresh frame intervals.
-        max_segment_s = strum_gap if self.strum_missing else c.max_gap_s
+        max_segment_s = strum_gap if self.strum_missing and not self.legacy_strum else c.max_gap_s
         self.strum_missing = False
         in_zone = (self.layout.in_strum_tracking_zone(point, c.strum_tracking_margin) if c.strum_path_enabled
                    else self.strum_in_region)
         if not in_zone:
             self.strum_reason = 'outside_strum_zone'
-            if not c.strum_path_enabled:
+            if not expanded_path:
                 self._reset_strum()
                 return self._state('fresh_chord_and_strum_hand_required'), []
         coordinate = self.layout.strum_coordinate(point)
@@ -470,7 +500,7 @@ class InstrumentLogic:
             motion_point = image_point
             max_jump, max_speed = c.max_jump_image_diag, c.max_speed_image_diag_s
         else:
-            motion_point = board_point if c.strum_path_enabled else point
+            motion_point = board_point if expanded_path else point
             max_jump, max_speed = c.max_jump_uv, c.max_speed_uv_s
         self.previous = (motion_point, now, tid, board_point, (frame_size, p.get('mirrored')))
         if previous is None:
@@ -491,7 +521,7 @@ class InstrumentLogic:
             if (not math.isfinite(hand_motion) or hand_motion * relative_motion <= 0 or
                     abs(hand_motion) < .5 * abs(relative_motion)):
                 fraction = None
-                self.axis_contact_time = self.crossing_time = None
+                self.axis_contact = self.crossing = None
         if (tid != previous[2] or dt > max_segment_s + 1e-9 or
                 (distance > max_jump and fraction is None) or distance / dt > max_speed):
             if tid != previous[2]:
@@ -507,13 +537,19 @@ class InstrumentLogic:
         anchor = self.anchor
         self.anchor = (side, coordinate, now, board_point)
         if anchor is None or side == anchor[0]:
-            self.crossing_time = None
+            self.crossing = None
             return self._state(), []
-        crossing_time, self.crossing_time = self.crossing_time, None
-        if require_crossing and crossing_time is None:
+        crossing, self.crossing = self.crossing, None
+        if require_crossing and crossing is None:
             self.strum_reason = 'strum_missed_axis' if in_zone else 'outside_strum_zone'
             return self._state(), []
-        if not self.chord_valid or (crossing_time is not None and crossing_time < self.selection_ready_at - 1e-9):
+        key = self.current_chord if self.chord_valid else None
+        if crossing is not None:
+            if c.selection_latch:
+                key = crossing.selection
+            elif key is not None and crossing.time < self.selection_ready_at - 1e-9:
+                key = None
+        if key is None:
             self.strum_reason = 'selection_not_ready'
             return self._state(), []
         if c.downstroke_only and side == 'above':
@@ -531,9 +567,9 @@ class InstrumentLogic:
         event = {'event_id': self.event_id, 'source_frame_id': frame, 'timestamp_monotonic_s': self.clock(),
                  'source_timestamp_monotonic_s': now,
                  'direction': 'down' if side == 'below' else 'up', 'velocity': velocity,
-                 **self.selection(self.current_chord), 'mode': self.performance.mode,
+                 **self.selection(key), 'mode': self.performance.mode,
                  'tonic': self.performance.tonic, 'duration_ms': 900,
                  'performance_revision': self.performance.revision}
-        if crossing_time is not None:
-            event['crossing_timestamp_monotonic_s'] = crossing_time
+        if crossing is not None:
+            event['crossing_timestamp_monotonic_s'] = crossing.time
         return self._state(speed=speed), [event]

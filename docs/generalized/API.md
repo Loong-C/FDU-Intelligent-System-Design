@@ -39,8 +39,11 @@ the board's arbitrary UV scale and aspect ratio. `max_jump_image_diag` limits
 segments that do not cross the finite axis; `max_speed_image_diag_s` limits all
 segments. Missing/nonfinite/out-of-image points or a changed image size break the
 gesture. Axis intersection remains in board UV, and musical speed/velocity still
-uses region-local units. Library defaults and recordings without this setting
-use `"board"` and retain `max_jump_uv` / `max_speed_uv_s` behavior.
+uses region-local units. The library defaults to `"board"`.
+Replay of recordings that predate both `min_velocity` and `strum_motion_space`
+applies the recorded jump and speed limits in the original strum-region units.
+It starts the trajectory after selection and resets it on leaving the tracking
+zone. An explicit replay preset uses the current trajectory rules.
 
 In image mode, the default jump limit is 0.15 diagonals and the speed limit is
 1.5 diagonals/s. A shift of the previous board point greater than

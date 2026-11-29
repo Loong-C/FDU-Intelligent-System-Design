@@ -110,17 +110,58 @@ class HandTrackerTimingTests(unittest.TestCase):
             self.assertEqual(packet['timestamp_monotonic_s'], 8.)
             self.assertEqual(self.tracker.continuity.update.call_args.args[-1], 8.)
 
-    def test_role_swap_cannot_inherit_either_previous_id(self):
-        left, right = hand('Left', (.25, .5), 11), hand('Right', (.75, .5), 12)
-        self.tracker._assign_track_ids([left, right], 1.)
-        old_ids = {left['track_id'], right['track_id']}
-        flipped = [dict(left, handedness='Right'), dict(right, handedness='Left')]
-        self.tracker._assign_track_ids(flipped, 1.05)
-        self.assertTrue(old_ids.isdisjoint({item['track_id'] for item in flipped}))
-        self.tracker.continuity.conflicted_roles = {'Left', 'Right'}
-        self.tracker._assign_track_ids(flipped, 1.08)
-        self.assertEqual(self.tracker.tracks, {})
-        self.assertTrue(all(hand['tracking_identity_conflict'] for hand in flipped))
+    def tracked_hands(self, t, hands):
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        result = self.tracker.continuity.update(image, hands, t)
+        self.tracker._assign_track_ids(result, t)
+        return result
+
+    def test_role_swap_clears_latched_selection_and_optical_tracks(self):
+        for start, swap_both in enumerate((True, False), 1):
+            with self.subTest(swap_both=swap_both):
+                logic = InstrumentLogic(config=InteractionConfig(selection_latch=True), clock=lambda: t)
+                for t in (start, start+.11):
+                    frame = packet(t)
+                    frame['hands'] = self.tracked_hands(t, frame['hands'])
+                    state, _ = logic.process(frame)
+                self.assertTrue(state['selection_valid'])
+                old_ids = {h['track_id'] for h in frame['hands']}
+                t = start+.16
+                frame = packet(t)
+                left, right = frame['hands']
+                left['handedness'], right['handedness'] = 'Right', 'Left'
+                frame['hands'] = self.tracked_hands(t, [left, right] if swap_both else [left])
+                state, events = logic.process(frame)
+                self.assertTrue(all(h['tracking_identity_conflict'] for h in frame['hands']))
+                self.assertTrue(old_ids.isdisjoint(h['track_id'] for h in frame['hands']))
+                self.assertEqual(state['reason'], 'ambiguous_hand_identity')
+                self.assertIsNone(state['selected_degree'])
+                self.assertEqual(events, [])
+                self.assertEqual(self.tracker.tracks, {})
+                self.assertEqual(self.tracker.continuity.previous, [])
+                t = start+.21
+                frame = packet(t)
+                frame['hands'] = self.tracked_hands(t, frame['hands'])
+                state, events = logic.process(frame)
+                self.assertEqual(state['selection_reason'], 'dwelling')
+                self.assertFalse(state['selection_valid'])
+                self.assertEqual(events, [])
+
+    def test_nearby_hands_preserve_ids_through_a_short_model_dropout(self):
+        left, right = hand('Left', (.45, .5), 1), hand('Right', (.49, .5), 2)
+        first = self.tracked_hands(1., [left, right])
+        ids = {h['handedness']: h['track_id'] for h in first}
+        for t, observations in ((1.05, [right]), (1.10, [right, left])):
+            result = self.tracked_hands(t, observations)
+            self.assertEqual(len(result), len(observations))
+            self.assertTrue(all(h['track_id'] == ids[h['handedness']] for h in result))
+            self.assertFalse(any(h.get('tracking_identity_conflict') for h in result))
+
+        # The left hand moves into the former right-hand position as both hands move to the right.
+        moved = [hand('Left', (.49, .5), 1), hand('Right', (.53, .5), 2)]
+        result = self.tracked_hands(1.15, moved)
+        self.assertFalse(any(h.get('tracking_identity_conflict') for h in result))
+        self.assertEqual(result[1]['track_id'], ids['Right'])
 
     def test_threshold_update_expires_old_tracks_and_serializes_current_settings(self):
         tracker = self.tracker

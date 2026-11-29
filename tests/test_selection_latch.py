@@ -69,6 +69,36 @@ class SelectionLatchTests(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertEqual([e['degree'] for e in self.step(.50, left=None, y=.7)[1]], [2])
 
+    def test_crossing_on_the_confirmation_frame_uses_the_note_active_at_the_axis(self):
+        for target, next_degree in (((.16, .5), 2), ((.85, .9), None)):
+            for approach, end, expected in ((.45, .65, 1), (.35, .55, next_degree)):
+                with self.subTest(target=target, approach=approach):
+                    self.setUp()
+                    self.step(.20, left=target, y=.3)
+                    self.step(.25, left=target, y=approach)
+                    state, events = self.step(.33, left=target, y=end)
+                    self.assertEqual(state['selected_degree'], next_degree)
+                    self.assertEqual([e['degree'] for e in events], [] if expected is None else [expected])
+                    if events:
+                        self.assertAlmostEqual(events[0]['crossing_timestamp_monotonic_s'],
+                                               .27 if expected == 1 else .31)
+
+    def test_pending_axis_crossing_keeps_its_note_until_the_opposite_threshold(self):
+        for target, next_degree in (((.16, .5), 2), ((.85, .9), None)):
+            for touches_axis in (False, True):
+                with self.subTest(target=target, touches_axis=touches_axis):
+                    self.setUp()
+                    self.step(.20, left=target, y=.3)
+                    self.step(.24, left=target, y=.45)
+                    self.assertEqual(self.step(.28, left=target, y=.50 if touches_axis else .52)[1], [])
+                    state, events = self.step(.31, left=target, y=.53)
+                    self.assertEqual(state['selected_degree'], next_degree)
+                    self.assertEqual(events, [])
+                    event, = self.step(.34, left=target, y=.65)[1]
+                    self.assertEqual(event['degree'], 1)
+                    self.assertLess(event['crossing_timestamp_monotonic_s'], .30)
+                    self.assertEqual(self.step(.38, left=target, y=.7)[1], [])
+
     def test_single_frame_cell_change_or_exit_never_clears_the_note(self):
         for position, reason in (((.16, .5), 'selection_changing'), ((.11, .82), 'selection_releasing')):
             with self.subTest(reason=reason):
