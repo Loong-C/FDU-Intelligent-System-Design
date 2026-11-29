@@ -115,6 +115,9 @@ function boardReason(board) {
 
 function chordMessage(data) {
   const state = data.interaction || {};
+  if (state.selection_valid && state.selection_latched) return '选音保持 · 右手仍可拨弦，换格停留后更新';
+  if (state.selection_valid && state.selection_reason === 'selection_changing') return '正在确认 '+prettyNote(state.candidate_label)+' · 仍可拨响当前音';
+  if (state.selection_valid && state.selection_reason === 'selection_releasing') return '正在确认离区 · 暂时保持当前音';
   if (state.selection_reason === 'selection_temporarily_held') return '短时保留选音 · 可继续拨弦';
   if (state.selection_valid) return state.downstroke_only ? '已选中 · 右手向下拨弦' : '已选中 · 右手可上下拨弦';
   const reason = state.selection_reason || state.reason;

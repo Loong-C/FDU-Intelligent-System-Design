@@ -40,6 +40,24 @@ zero disables the corresponding grace. Library defaults and historical recording
 without this option use fixed windows. `min_velocity` defaults to 48, with values
 from 1 through 127. Replay defaults missing historical `min_velocity` to 1.
 
+Live services set `selection_reacquire_s=0.5` (library and historical default 0).
+It permits immediate selection recovery only after a fresh reliable observation
+of the same track in the same cell, within 500 ms of the last observation. It does
+not extend the shorter missing-hand playback grace. Unconfirmed candidates can
+resume only within the selection grace. Recovery cannot backdate selection or
+emit an earlier crossing. Conflicting observations and board/time resets clear
+this memory.
+
+Live `selection_latch=true` retains a confirmed musical selection while the left
+hand is missing or unreliable, independently of the strict-mode grace. It never
+creates hand coordinates. Both leaving the selection and entering another cell
+require continuous reliable observations for `chord_dwell_s`; the old note remains
+valid until that confirmation. Returning to the original cell or a missing/weak
+observation cancels the pending change. Board/service/time/identity errors
+and performance changes clear it. Right-hand freshness and crossing requirements
+are unchanged. State `selection_latched=true` and reason `selection_latched` mean
+this frame is using the held selection. Library/historical default is false.
+
 Event `timestamp_monotonic_s` is the confirmation time. The additive
 `source_timestamp_monotonic_s` identifies the confirming frame's capture time and
 `crossing_timestamp_monotonic_s` estimates the finite-axis crossing time. Audio

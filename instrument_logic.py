@@ -37,6 +37,8 @@ class InteractionConfig:
     selection_margin_fraction: float | None = .05
     adaptive_grace: bool = False
     min_velocity: int = 48
+    selection_reacquire_s: float = 0.
+    selection_latch: bool = False
 
     def __post_init__(self):
         values = [v for v in vars(self).values() if isinstance(v, (float, int))]
@@ -49,18 +51,30 @@ class InteractionConfig:
                 not 0 <= self.chord_margin < .07 or not 0 <= self.confidence_min <= 1 or
                 not 0 <= self.handedness_min <= 1 or self.full_velocity_speed <= self.min_speed_uv_s):
             raise ValueError('Invalid interaction thresholds')
-        if not 0 <= self.selection_grace_s <= .3 or not 0 <= self.strum_gap_s <= .3:
+        if (not 0 <= self.selection_grace_s <= .3 or not 0 <= self.strum_gap_s <= .3 or
+                not 0 <= self.selection_reacquire_s <= .5):
             raise ValueError('Invalid temporal grace')
         if type(self.adaptive_grace) is not bool or type(self.min_velocity) is not int or not 1 <= self.min_velocity <= 127:
             raise ValueError('Invalid adaptive grace or MIDI velocity floor')
         if type(self.downstroke_only) is not bool:
             raise ValueError('downstroke_only must be boolean')
+        if type(self.selection_latch) is not bool:
+            raise ValueError('selection_latch must be boolean')
         if not self.chord_nodes or any(i not in range(21) for i in self.chord_nodes) or self.strum_node not in range(21):
             raise ValueError('Landmark indices must be in 0..20')
         if (type(self.strum_path_enabled) is not bool or not 0 <= self.strum_tracking_margin <= .5 or
                 (self.selection_margin_fraction is not None and
                  (not isinstance(self.selection_margin_fraction, (int, float)) or not 0 <= self.selection_margin_fraction <= .25))):
             raise ValueError('Invalid region/trajectory settings')
+
+
+@dataclass(frozen=True)
+class SelectionObservation:
+    track_id: int
+    region: str
+    dwell_start: float
+    seen_at: float
+    confirmed: bool
 
 
 class InstrumentLogic:
@@ -84,7 +98,10 @@ class InstrumentLogic:
         self.strum_missing = False
         self.strum_state = 'unarmed'
 
-    def _reset(self):
+    def _reset(self, *, selection_memory=None):
+        if self.config.selection_latch:
+            self.current_chord = None
+        self.selection_memory = selection_memory
         self.candidate = self.candidate_since = self.left_track = None
         self.chord_valid = False
         self.last_selection_time = self.selection_ready_at = None
@@ -119,6 +136,7 @@ class InstrumentLogic:
                 'candidate_chord': candidate['chord'], 'candidate_since_monotonic_s': self.candidate_since,
                 'selected_degree': selected['degree'], 'selected_label': selected['label'],
                 'selection_valid': self.chord_valid, 'candidate_degree': candidate['degree'],
+                'selection_latched': self.chord_reason == 'selection_latched',
                 'candidate_label': candidate['label'], 'selection_point_uv': self.chord_point_uv,
                 'selection_reason': self.chord_reason or reason,
                 'selection_dwell_progress': self.chord_dwell_progress,
@@ -170,15 +188,28 @@ class InstrumentLogic:
         self.chord_point_uv = point.tolist() if point is not None else None
         self.chord_dwell_progress = 0.
         if point is None:
+            if self.config.selection_latch and self.chord_valid:
+                # The performer keeps the confirmed note until a usable left-hand observation changes it.
+                self.candidate = self.candidate_since = None
+                self.chord_reason, self.chord_dwell_progress = 'selection_latched', 1.
+                return
             self.candidate = self.candidate_since = self.left_track = None
             self.chord_valid = False
             self.chord_reason = ('left_hand_missing' if hand is None else
                                  'left_hand_projection_unavailable' if hand.get('interaction_eligible') is False else
                                  'left_hand_unreliable')
+            memory = self.selection_memory
+            if memory is not None:
+                wrong_hand = hand is not None and hand.get('track_id') != memory.track_id
+                if (wrong_hand or self.chord_reason == 'left_hand_projection_unavailable' or
+                        now - memory.seen_at > self._reacquire_window(memory) + 1e-9):
+                    self.selection_memory = None
             return
+        memory, self.selection_memory = self.selection_memory, None
         track = hand.get('track_id')
         if track is None or track != self.left_track:
-            self.chord_valid = False
+            if not self.config.selection_latch:
+                self.chord_valid = False
             self.candidate = self.candidate_since = None
         self.left_track = track
         raw_chord = self.layout.chord_at(point)
@@ -187,22 +218,74 @@ class InstrumentLogic:
         if self.chord_valid and raw_chord is not None:
             if self.layout.contains_chord(self.current_chord, point, -margin(self.current_chord)):
                 self.candidate = self.current_chord
+                if self.config.selection_latch:
+                    self.candidate_since = None
                 self.chord_reason, self.chord_dwell_progress = 'selected', 1.
+                if raw_chord == self.current_chord:
+                    self._remember_selection(now)
                 return
         detected = self.layout.chord_at(point, margin(raw_chord))
+        if self.config.selection_latch and self.chord_valid:
+            self._update_latched_selection(raw_chord, detected, now)
+            return
         self.chord_valid = False
+        if self.config.selection_latch:
+            self.current_chord = None
         if detected is None:
             self.candidate = self.candidate_since = None
             self.chord_reason = 'chord_boundary' if raw_chord is not None else 'outside_chord_regions'
             return
-        if detected != self.candidate:
+        resume = (memory is not None and self.candidate is None and
+                  track == memory.track_id and detected == memory.region and
+                  now - memory.seen_at <= self._reacquire_window(memory) + 1e-9)
+        if resume:
+            self.candidate, self.candidate_since = detected, memory.dwell_start
+        elif detected != self.candidate:
             self.candidate, self.candidate_since = detected, now
         self.chord_reason = 'dwelling'
         self.chord_dwell_progress = min(1., max(0., (now - self.candidate_since) / self.config.chord_dwell_s))
         if self.candidate_since is not None and now - self.candidate_since >= self.config.chord_dwell_s - 1e-9:
             self.current_chord, self.chord_valid = detected, True
-            self.selection_ready_at = self.candidate_since + self.config.chord_dwell_s
+            self.selection_ready_at = now if resume else self.candidate_since + self.config.chord_dwell_s
             self.chord_reason, self.chord_dwell_progress = 'selected', 1.
+        self._remember_selection(now)
+
+    def _update_latched_selection(self, raw_chord, detected, now):
+        if raw_chord is not None and detected is None:
+            # The finger is still on the instrument, but too close to an edge to confirm a new cell.
+            self.candidate = self.candidate_since = None
+            self.chord_reason, self.chord_dwell_progress = 'selection_latched', 1.
+            return
+        if self.candidate_since is None or self.candidate != detected:
+            self.candidate, self.candidate_since = detected, now
+        elapsed = now - self.candidate_since
+        self.chord_dwell_progress = min(1., elapsed / self.config.chord_dwell_s)
+        if elapsed < self.config.chord_dwell_s - 1e-9:
+            self.chord_reason = 'selection_releasing' if detected is None else 'selection_changing'
+            return
+        self.current_chord = detected
+        self.chord_valid = detected is not None
+        self.selection_ready_at = self.candidate_since + self.config.chord_dwell_s if self.chord_valid else None
+        self.chord_reason = 'selected' if self.chord_valid else 'outside_chord_regions'
+        self.chord_dwell_progress = 1. if self.chord_valid else 0.
+        self.candidate_since = None
+
+    def _reacquire_window(self, observation):
+        if self.config.selection_latch:
+            return self._grace(self.config.selection_grace_s)
+        if observation.confirmed:
+            return self.config.selection_reacquire_s
+        return min(self.config.selection_reacquire_s, self._grace(self.config.selection_grace_s))
+
+    def _remember_selection(self, now):
+        # A confirmed latched note needs no reacquisition timer. Partial dwell still needs fresh support.
+        remember = (not self.chord_valid and self.config.selection_grace_s > 0 if self.config.selection_latch
+                    else self.config.selection_reacquire_s > 0)
+        if remember:
+            start = self.candidate_since
+            if start is None:
+                start = self.selection_ready_at - self.config.chord_dwell_s
+            self.selection_memory = SelectionObservation(self.left_track, self.candidate, start, now, self.chord_valid)
 
     def _side(self, v):
         return 'above' if v <= self.config.above_v else 'below' if v >= self.config.below_v else 'crossing'
@@ -268,13 +351,13 @@ class InstrumentLogic:
         strum_gap = self._grace(c.strum_gap_s)
         if (self.chord_reason == 'selection_temporarily_held' and
                 now - self.last_selection_time > selection_grace + 1e-9):
-            self._reset()
+            self._reset(selection_memory=self.selection_memory)
         previous_selection = self.chord_valid
         previous_track = self.left_track
         self._chord(by_role.get('Left'), now)
-        if self.chord_valid:
+        if self.chord_reason == 'selected':
             self.last_selection_time = now
-        elif (previous_selection and self.last_selection_time is not None and selection_grace > 0 and
+        elif (not c.selection_latch and previous_selection and self.last_selection_time is not None and selection_grace > 0 and
               now-self.last_selection_time <= selection_grace + 1e-9 and
               self.chord_reason in ('left_hand_missing', 'left_hand_unreliable', 'chord_boundary') and
               (by_role.get('Left') is None or by_role['Left'].get('track_id') == previous_track)):

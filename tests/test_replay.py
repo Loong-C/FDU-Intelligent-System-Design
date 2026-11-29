@@ -15,7 +15,7 @@ from tests.helpers import packet
 
 
 class RecordingReplayTests(unittest.TestCase):
-    def replay_downstroke(self, config, *, legacy=False, miss_right=False):
+    def replay_downstroke(self, config, *, legacy=False, miss_right=False, miss_left=False):
         tracker = SyntheticHandTracker()
         track = tracker.process
 
@@ -23,6 +23,8 @@ class RecordingReplayTests(unittest.TestCase):
             display, packet = track(raw, timestamp)
             if miss_right and packet['frame_id'] == 6:
                 packet['hands'] = [h for h in packet['hands'] if h['handedness'] != 'Right']
+            if miss_left and packet['frame_id'] >= 4:
+                packet['hands'] = [h for h in packet['hands'] if h['handedness'] != 'Left']
             return display, packet
 
         now = [1.]
@@ -42,6 +44,8 @@ class RecordingReplayTests(unittest.TestCase):
                         if legacy:
                             del settings['interaction']['min_velocity']
                             del settings['interaction']['adaptive_grace']
+                            del settings['interaction']['selection_latch']
+                            del settings['interaction']['selection_reacquire_s']
                         self.assertTrue(recorder.submit(packet, raw, settings))
             finally:
                 recorder.close()
@@ -65,6 +69,11 @@ class RecordingReplayTests(unittest.TestCase):
         event = self.replay_downstroke(config, miss_right=True)
         self.assertEqual(event['source_frame_id'], 7)
         self.assertGreaterEqual(event['velocity'], config.min_velocity)
+
+    def test_replay_preserves_latched_note_through_long_left_dropout(self):
+        config = InteractionConfig(downstroke_only=True, adaptive_grace=True, selection_latch=True,
+                                   selection_grace_s=.18, selection_reacquire_s=.5)
+        self.replay_downstroke(config, miss_left=True)
 
     def test_lossless_alignment_replay_states_clock_and_mock_audio(self):
         with tempfile.TemporaryDirectory() as root:

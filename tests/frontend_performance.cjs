@@ -136,6 +136,22 @@ test('a recording response updates recording status without replacing live frame
   assert.equal(element('modeMelody').attributes.get('aria-pressed'), 'true');
 });
 
+test('a latched selection remains visible during left-hand loss and clears on invalidation', async () => {
+  const {element, poll} = await dashboard();
+  const held = snapshot('first', 0, 42);
+  held.packet.interaction = {selection_valid:true, selection_latched:true, selected_label:'C',
+    selected_degree:1, selection_reason:'selection_latched'};
+  await poll(held);
+  assert.equal(element('chord').textContent, '1 · C');
+  assert.match(element('chordState').textContent, /选音保持/);
+  const lost = snapshot('first', 0, 43);
+  lost.packet.interaction = {selection_valid:false, selection_latched:false,
+    selection_reason:'board_or_service_unavailable'};
+  await poll(lost);
+  assert.equal(element('chord').textContent, '—');
+  assert.match(element('chordState').textContent, /板面定位未就绪/);
+});
+
 test('diagnostic result persists for two seconds and clears on service restart', async () => {
   const {element, diagnostics} = await dashboard();
   const frame = (id, reason, instance = 'first') => ({
