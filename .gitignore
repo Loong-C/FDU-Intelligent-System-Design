@@ -2,6 +2,12 @@
 .venv-jetson/
 __pycache__/
 outputs/
+/presentations/latex_dual_route/build/
+# Default local board/preset pairs saved by the calibration UI.
+/config/boards/custom_board.json
+/config/presets/custom_board.json
+/config/boards/custom_board_[0-9]*.json
+/config/presets/custom_board_[0-9]*.json
 *.log
 vendor/opencv_zoo/
 .env
