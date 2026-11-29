@@ -216,6 +216,7 @@ class Service:
             data.setdefault('selection_grace_s', .18)
             data.setdefault('selection_reacquire_s', .5)
             data.setdefault('selection_latch', True)
+            data.setdefault('strum_motion_space', 'image')
             data.setdefault('downstroke_only', True)
             data.setdefault('strum_gap_s', .15)
             data.setdefault('adaptive_grace', True)

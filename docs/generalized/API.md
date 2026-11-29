@@ -28,10 +28,26 @@ The `flip-u` compatibility transform reflects regions and this normal together.
 Optional `chord_frame` and `strum_frame` are convex four-corner polygons in plane
 UV, ordered as local (0,0)/(1,0)/(1,1)/(0,1). When present, chord margins and musical
 strum speed use the corresponding region-local unit square. With trajectory
-strumming enabled, anomalous jumps and maximum speed are checked in board UV.
+strumming enabled, library defaults check anomalous jumps and maximum speed in board UV.
 Published landmarks and display polygons remain in board UV. Legacy presets
 without these fields retain their original UV units. The compatibility field
 `strum_speed_uv_s` uses region units/s when `strum_frame` is supplied.
+
+Live services set `strum_motion_space="image"`. Anomaly limits then use the
+current thumb's `landmarks_px` divided by the image diagonal, independently of
+the board's arbitrary UV scale and aspect ratio. `max_jump_image_diag` limits
+segments that do not cross the finite axis; `max_speed_image_diag_s` limits all
+segments. Missing/nonfinite/out-of-image points or a changed image size break the
+gesture. Axis intersection remains in board UV, and musical speed/velocity still
+uses region-local units. Library defaults and recordings without this setting
+use `"board"` and retain `max_jump_uv` / `max_speed_uv_s` behavior.
+
+In image mode, the default jump limit is 0.15 diagonals and the speed limit is
+1.5 diagonals/s. A shift of the previous board point greater than
+`max_board_shift_image_diag` (default 0.06) resets the gesture. At the axis,
+the previous thumb pixel is also projected under the current pose. Its motion
+must explain at least half the relative movement perpendicular to the axis and
+agree with the crossing direction.
 
 Live services enable `InteractionConfig.adaptive_grace`. Its effective selection
 and strum grace periods use the greater of the configured base and 2.5 times the

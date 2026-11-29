@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import math
 from statistics import median
 import numpy as np
-from instrument_geometry import InstrumentLayout
+from instrument_geometry import InstrumentLayout, display_to_raw_xy, project
 from music import Performance, LEGACY_DEGREES, LEGACY_NOTES
 from timing import monotonic_s
 
@@ -39,6 +39,10 @@ class InteractionConfig:
     min_velocity: int = 48
     selection_reacquire_s: float = 0.
     selection_latch: bool = False
+    strum_motion_space: str = 'board'
+    max_jump_image_diag: float = .15
+    max_speed_image_diag_s: float = 1.5
+    max_board_shift_image_diag: float = .06
 
     def __post_init__(self):
         values = [v for v in vars(self).values() if isinstance(v, (float, int))]
@@ -60,6 +64,10 @@ class InteractionConfig:
             raise ValueError('downstroke_only must be boolean')
         if type(self.selection_latch) is not bool:
             raise ValueError('selection_latch must be boolean')
+        if (self.strum_motion_space not in ('board', 'image') or
+                any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                    for value in (self.max_jump_image_diag, self.max_speed_image_diag_s, self.max_board_shift_image_diag))):
+            raise ValueError('Invalid strum motion space or image thresholds')
         if not self.chord_nodes or any(i not in range(21) for i in self.chord_nodes) or self.strum_node not in range(21):
             raise ValueError('Landmark indices must be in 0..20')
         if (type(self.strum_path_enabled) is not bool or not 0 <= self.strum_tracking_margin <= .5 or
@@ -181,6 +189,18 @@ class InstrumentLogic:
                 return None
             return uv[list(nodes)].mean(axis=0)
         except (KeyError, ValueError, TypeError):
+            return None
+
+    def _strum_image_point(self, right, frame_size):
+        try:
+            points = np.asarray(right['landmarks_px'], dtype=np.float64)
+            if points.shape not in ((21, 2), (21, 3)):
+                return None
+            xy = points[self.config.strum_node, :2]
+            if not np.isfinite(xy).all() or np.any(xy < 0) or np.any(xy >= frame_size):
+                return None
+            return xy / math.hypot(*frame_size)
+        except (KeyError, TypeError, ValueError, OverflowError):
             return None
 
     def _chord(self, hand, now):
@@ -365,6 +385,44 @@ class InstrumentLogic:
             self.left_track = previous_track
             self.chord_reason = 'selection_temporarily_held'
         right = by_role.get('Right')
+        frame_size = image_point = previous_in_current_pose = None
+        if c.strum_motion_space == 'image':
+            frame_size = (p.get('frame_width'), p.get('frame_height'))
+            mirrored = p.get('mirrored')
+            if not all(type(n) is int and n > 0 for n in frame_size) or type(mirrored) is not bool:
+                self._reset_strum()
+                self.strum_reason = 'strum_image_unavailable'
+                return self._state(), []
+            if self.previous is not None and (frame_size, mirrored) != self.previous[4]:
+                self._reset_strum()
+                self.strum_reason = 'strum_frame_size_changed'
+                return self._state(), []
+            if right is not None:
+                image_point = self._strum_image_point(right, frame_size)
+                if image_point is None:
+                    self._reset_strum()
+                    self.strum_reason = 'strum_image_unavailable'
+                    return self._state(), []
+            start_image = self.previous[0] if self.previous is not None else image_point
+            if start_image is not None:
+                raw = display_to_raw_xy([start_image * math.hypot(*frame_size)], frame_size[0], mirrored)
+                mapped = project(raw, p['instrument'].get('homography_camera_to_instrument'))
+                if mapped is None:
+                    self._reset_strum()
+                    self.strum_reason = 'invalid_region_projection'
+                    return self._state(), []
+                previous_in_current_pose = mapped[0]
+                if self.previous is not None:
+                    # Where would the old board point appear in this frame if the thumb had stayed on it?
+                    moved = project([self.previous[3]], p['instrument'].get('homography_instrument_to_camera'))
+                    if moved is None:
+                        self._reset_strum()
+                        self.strum_reason = 'invalid_region_projection'
+                        return self._state(), []
+                    if np.linalg.norm(moved[0] - raw[0]) > c.max_board_shift_image_diag * math.hypot(*frame_size):
+                        self._reset_strum()
+                        self.strum_reason = 'strum_board_shift'
+                        return self._state(), []
         point = self._point(right, (c.strum_node,))
         if point is not None:
             self.strum_point_uv = point.tolist()
@@ -408,19 +466,34 @@ class InstrumentLogic:
             return self._state('invalid_region_projection'), []
         tid, side = right['track_id'], self._side(coordinate)
         previous = self.previous
-        self.previous = (point, now, tid, board_point)
+        if image_point is not None:
+            motion_point = image_point
+            max_jump, max_speed = c.max_jump_image_diag, c.max_speed_image_diag_s
+        else:
+            motion_point = board_point if c.strum_path_enabled else point
+            max_jump, max_speed = c.max_jump_uv, c.max_speed_uv_s
+        self.previous = (motion_point, now, tid, board_point, (frame_size, p.get('mirrored')))
         if previous is None:
             self._observe_strum_axis(coordinate, None)
             if side != 'crossing':
                 self.anchor = (side, coordinate, now, board_point)
             self.strum_state = side if self.anchor else 'unarmed'
             return self._state(), []
-        distance = float(np.linalg.norm(board_point - previous[3]) if c.strum_path_enabled
-                         else np.linalg.norm(point - previous[0]))
+        distance = float(np.linalg.norm(motion_point - previous[0]))
         dt = now - previous[1]
-        fraction = self.layout.strum_crossing_fraction(previous[3], board_point) if c.strum_path_enabled else None
+        # Image mode needs an observed crossing even when both samples must stay inside the strum band.
+        require_crossing = c.strum_path_enabled or image_point is not None
+        fraction = self.layout.strum_crossing_fraction(previous[3], board_point) if require_crossing else None
+        if fraction is not None and previous_in_current_pose is not None:
+            # Hold the board pose fixed to measure how much of the crossing came from the observed thumb motion.
+            relative_motion = coordinate - self.layout.strum_coordinate(previous[3])
+            hand_motion = coordinate - self.layout.strum_coordinate(previous_in_current_pose)
+            if (not math.isfinite(hand_motion) or hand_motion * relative_motion <= 0 or
+                    abs(hand_motion) < .5 * abs(relative_motion)):
+                fraction = None
+                self.axis_contact_time = self.crossing_time = None
         if (tid != previous[2] or dt > max_segment_s + 1e-9 or
-                (distance > c.max_jump_uv and fraction is None) or distance / dt > c.max_speed_uv_s):
+                (distance > max_jump and fraction is None) or distance / dt > max_speed):
             if tid != previous[2]:
                 self.strum_reason = 'strum_identity_changed'
             elif in_zone or fraction is not None:
@@ -437,7 +510,7 @@ class InstrumentLogic:
             self.crossing_time = None
             return self._state(), []
         crossing_time, self.crossing_time = self.crossing_time, None
-        if c.strum_path_enabled and crossing_time is None:
+        if require_crossing and crossing_time is None:
             self.strum_reason = 'strum_missed_axis' if in_zone else 'outside_strum_zone'
             return self._state(), []
         if not self.chord_valid or (crossing_time is not None and crossing_time < self.selection_ready_at - 1e-9):
