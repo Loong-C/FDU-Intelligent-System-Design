@@ -112,21 +112,29 @@ class SoundDeviceBackend:
 
 
 class AudioEngine:
+    """Expire queued work after max_event_age_s and camera samples after max_source_age_s."""
+
     def __init__(self, backend=None, sample_rate=48000, queue_size=8, max_voices=8,
-                 max_event_age_s=.2, clock=monotonic_s, enabled=True, sound_bank=None):
-        if queue_size < 1 or max_voices < 1 or sample_rate < 8000 or max_event_age_s <= 0:
+                 max_event_age_s=.2, clock=monotonic_s, enabled=True, sound_bank=None,
+                 max_source_age_s=.35):
+        if (queue_size < 1 or max_voices < 1 or sample_rate < 8000 or
+                any(not math.isfinite(limit) or limit <= 0 for limit in (max_event_age_s, max_source_age_s))):
             raise ValueError('Invalid audio configuration')
         self.backend = backend if backend is not None else SoundDeviceBackend()
         self.sample_rate, self.clock = sample_rate, clock
         self.queue = queue.Queue(maxsize=queue_size)
         self.max_voices, self.max_event_age_s = max_voices, max_event_age_s
+        self.max_source_age_s = max_source_age_s
         self.sound_bank = sound_bank or SynthSoundBank(sample_rate)
-        self.voices, self.latencies_ms = [], deque(maxlen=256)
+        self.voices, self.callback_timings_ms = [], deque(maxlen=256)
         self.submit_lock = threading.Lock()
+        self.drop_lock = threading.Lock()
+        self.drop_reasons = dict.fromkeys(('invalid_event', 'revision_mismatch', 'backend_unavailable',
+                                           'queue_full', 'source_expired', 'queue_expired'), 0)
         self.performance_revision = self.render_revision = 0
         self.fade_voices = []
         self.fade_remaining = 0
-        self.high_water = self.accepted = self.played = self.dropped = self.duplicates = 0
+        self.high_water = self.accepted = self.played = self.duplicates = 0
         self.error = None
         self.status = 'starting' if enabled else 'disabled'
         if enabled:
@@ -140,13 +148,21 @@ class AudioEngine:
                 except Exception:
                     pass
 
+    def _drop(self, reason):
+        with self.drop_lock:
+            self.drop_reasons[reason] += 1
+        return False
+
     def submit(self, event):
         """Return immediately. IDs are monotonic; old/replayed IDs never re-enter playback."""
         try:
+            decision_time = event['timestamp_monotonic_s']
+            source_time = event.get('source_timestamp_monotonic_s', decision_time)
             valid = (type(event['event_id']) is int and event['event_id'] > 0 and
                      event['direction'] in ('up', 'down') and
                      type(event['velocity']) is int and 1 <= event['velocity'] <= 127 and
-                     math.isfinite(event['timestamp_monotonic_s']) and
+                     math.isfinite(decision_time) and math.isfinite(source_time) and
+                     source_time <= decision_time + .01 and
                      type(event.get('performance_revision', 0)) is int and
                      event.get('duration_ms', 900) == 900)
             if 'notes_midi' in event:
@@ -156,29 +172,31 @@ class AudioEngine:
         except (KeyError, TypeError, ValueError):
             valid = False
         if not valid:
-            return False
+            return self._drop('invalid_event')
         with self.submit_lock:
             if event.get('performance_revision', 0) != self.performance_revision:
-                self.dropped += 1
-                return False
+                return self._drop('revision_mismatch')
             if event['event_id'] <= self.high_water:
                 self.duplicates += 1
                 return False
 
             self.high_water = event['event_id']
             if self.status not in ('ready', 'mock') or self.backend.error:
-                self.dropped += 1
-                return False
+                return self._drop('backend_unavailable')
+            enqueued = self.clock()
+            if max(source_time, decision_time) > enqueued + .01:
+                return self._drop('invalid_event')
+            if enqueued - source_time > self.max_source_age_s:
+                return self._drop('source_expired')
             try:
                 queued = dict(event)
                 if 'notes_midi' in queued:
                     queued['notes_midi'] = list(queued['notes_midi'])
-                self.queue.put_nowait(queued)
+                self.queue.put_nowait((queued, source_time, enqueued))
                 self.accepted += 1
                 return True
             except queue.Full:
-                self.dropped += 1
-                return False
+                return self._drop('queue_full')
 
     def set_performance_revision(self, revision):
         """Clear pending old events; leave active voices to the audio callback."""
@@ -191,7 +209,7 @@ class AudioEngine:
                     self.queue.get_nowait()
                 except queue.Empty:
                     break
-                self.dropped += 1
+                self._drop('revision_mismatch')
 
     def render(self, frames):
         # Sole owner of voices: audio callback (or explicitly driven mock).
@@ -210,17 +228,29 @@ class AudioEngine:
             self.voices = []
             self.fade_remaining = max(1, int(self.sample_rate*.01))
             self.render_revision = revision
-        for event in events:
-            age = now - event['timestamp_monotonic_s']
-            if event.get('performance_revision', 0) != revision or age < -.01 or age > self.max_event_age_s:
-                self.dropped += 1
+        for event, source_time, enqueued in events:
+            wait = now - enqueued
+            source_age = now - source_time
+            if event.get('performance_revision', 0) != revision:
+                self._drop('revision_mismatch')
+                continue
+            if self.status not in ('ready', 'mock') or self.backend.error:
+                self._drop('backend_unavailable')
+                continue
+            if wait > self.max_event_age_s:
+                self._drop('queue_expired')
+                continue
+            if source_age > self.max_source_age_s:
+                self._drop('source_expired')
                 continue
             if len(self.voices) >= self.max_voices:
                 self.voices.pop(0)
             self.voices.append([self.sound_bank.get_sound(event), 0, event['velocity']/127])
             self.backend.begin_event(event)
             self.played += 1
-            self.latencies_ms.append(max(0, age)*1000)
+            decision_age = now - event['timestamp_monotonic_s']
+            self.callback_timings_ms.append((max(0, decision_age)*1000, max(0, source_age)*1000,
+                                             max(0, wait)*1000))
         output = np.zeros(frames, np.float32)
         if self.fade_remaining:
             fade_count = min(frames, self.fade_remaining)
@@ -247,14 +277,19 @@ class AudioEngine:
         stream = getattr(self.backend, 'stream', None)
         if self.status == 'ready' and stream is not None and not stream.active:
             error = error or 'Audio output stream is inactive'
-        values = list(self.latencies_ms)
+        values = list(self.callback_timings_ms)
+        p50, p95 = np.percentile(values, [50, 95], axis=0).tolist() if values else ([None]*3, [None]*3)
+        with self.drop_lock:
+            drop_reasons = self.drop_reasons.copy()
         return {'status': 'error' if error else self.status, 'backend': self.backend.name, 'error': error,
                 'queue_depth': self.queue.qsize(), 'queue_capacity': self.queue.maxsize,
                 'accepted_events': self.accepted, 'played_events': self.played,
-                'dropped_events': self.dropped, 'duplicate_events': self.duplicates,
+                'dropped_events': sum(drop_reasons.values()), 'drop_reasons': drop_reasons,
+                'duplicate_events': self.duplicates,
                 'output_underflows': getattr(self.backend, 'underflows', 0),
-                'event_to_callback_ms_p50': float(np.median(values)) if values else None,
-                'event_to_callback_ms_p95': float(np.percentile(values, 95)) if values else None}
+                'event_to_callback_ms_p50': p50[0], 'event_to_callback_ms_p95': p95[0],
+                'source_to_callback_ms_p50': p50[1], 'source_to_callback_ms_p95': p95[1],
+                'queue_wait_ms_p50': p50[2], 'queue_wait_ms_p95': p95[2]}
 
     def close(self):
         try:

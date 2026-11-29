@@ -1,6 +1,7 @@
 """OpenCV Zoo inference and a reusable, JSON-compatible landmark contract."""
 from pathlib import Path
-from hand_continuity import HandContinuity
+from hand_continuity import HandContinuity, palm_points, reliable
+from timing import monotonic_s
 import sys
 import time
 import cv2 as cv
@@ -22,19 +23,78 @@ EDGES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
 
 
 class HandTracker:
-    def __init__(self, palm_threshold=0.6, hand_threshold=0.8, max_hands=2, mirror=True, continuity_s=0.):
+    def __init__(self, palm_threshold=0.6, hand_threshold=0.8, max_hands=2, mirror=True, continuity_s=0.,
+                 confidence_min=.8, handedness_min=.6):
         self.palm = MPPalmDet(str(ROOT / 'models/palm_detection_mediapipe_2023feb.onnx'),
                               scoreThreshold=palm_threshold, nmsThreshold=0.3)
         self.pose = MPHandPose(str(ROOT / 'models/handpose_estimation_mediapipe_2023feb.onnx'),
                                confThreshold=hand_threshold)
         self.max_hands, self.mirror = max_hands, mirror
-        self.continuity = HandContinuity(continuity_s) if continuity_s > 0 else None
+        self.confidence_min, self.handedness_min = confidence_min, handedness_min
+        self._configuration = dict(palm_threshold=palm_threshold, hand_threshold=hand_threshold,
+                                   max_hands=max_hands, continuity_s=continuity_s)
+        self.continuity = HandContinuity(continuity_s, confidence_min, handedness_min) if continuity_s > 0 else None
         self.tracks, self.next_id, self.frame_id = {}, 1, 0
 
-    def process(self, bgr, timestamp=None):
-        """Returns (display-coordinate BGR image, packet). No smoothing or audio."""
+    def configuration(self):
+        return dict(self._configuration, confidence_min=self.confidence_min, handedness_min=self.handedness_min)
+
+    def set_confidence_thresholds(self, confidence_min, handedness_min):
+        if (confidence_min, handedness_min) == (self.confidence_min, self.handedness_min):
+            return
+        self.confidence_min, self.handedness_min = confidence_min, handedness_min
+        self.tracks.clear()
+        if self.continuity is not None:
+            self.continuity = HandContinuity(self.continuity.grace_s, confidence_min, handedness_min)
+
+    def _assign_track_ids(self, hands, now):
+        # Anatomical role and palm geometry must agree. Retire the ID on an ambiguous crossing.
+        previous = {role: track for role, track in self.tracks.items() if 0 < now-track[2] < .5}
+        updated = previous.copy()
+        roles = [h['handedness'] for h in hands]
+        conflicts = self.continuity.conflicted_roles if self.continuity is not None else set()
+        blocked = conflicts.union(role for role in roles if roles.count(role) > 1)
+        observations, reliable_roles, opposite_matches = [], set(), set()
+        for hand in hands:
+            role = hand['handedness']
+            points = palm_points(hand, 'landmarks_normalized')
+            distances = {key: np.sqrt(np.mean(np.sum((points-track[1])**2, axis=1)))
+                         for key, track in previous.items()}
+            own = distances.get(role, float('inf'))
+            other = min((d for key, d in distances.items() if key != role), default=float('inf'))
+            trusted = reliable(hand, self.confidence_min, self.handedness_min)
+            observations.append((hand, role, points, own, other, trusted))
+            if trusted:
+                reliable_roles.add(role)
+                if hand.get('tracking_method') != 'optical_flow' and other < .05 and other+.01 < own:
+                    opposite_matches.add(role)
+        # A lone relabelled palm or a reciprocal swap invalidates the gesture. Two distinct hands
+        # moving close together can put one palm near the other's old position without a swap.
+        if opposite_matches and opposite_matches == reliable_roles:
+            blocked.update(('Left', 'Right'))
+            if self.continuity is not None:
+                self.continuity.conflicted_roles.update(blocked)
+                self.continuity.previous.clear()
+        for role in blocked:
+            updated.pop(role, None)
+        for hand, role, points, own, other, trusted in observations:
+            if role in blocked:
+                hand['tracking_identity_conflict'] = True
+            if role not in blocked and own < .2 and own+.01 < other:
+                track_id = previous[role][0]
+            else:
+                track_id = self.next_id
+                self.next_id += 1
+            hand['track_id'] = track_id
+            if role not in blocked and trusted:
+                updated[role] = (track_id, points, now)
+        self.tracks = updated
+
+    def process(self, bgr, timestamp=None, timestamp_monotonic_s=None):
+        """Return the display image and a packet timed at capture, before inference."""
         started = time.perf_counter()
         captured = time.time() if timestamp is None else timestamp
+        now = monotonic_s() if timestamp_monotonic_s is None else timestamp_monotonic_s
         frame = cv.flip(bgr, 1) if self.mirror else bgr.copy()
         height, width = frame.shape[:2]
         hands = []
@@ -67,27 +127,13 @@ class HandTracker:
                 'landmarks_normalized': (screen / [width, height, width]).tolist(),
                 'landmarks_world_m': world.tolist(),
             })
-        # Short-lived spatial IDs are independent of the left/right prediction.
-        now = time.monotonic()
         if self.continuity is not None:
             hands = self.continuity.update(frame, hands, now)[:self.max_hands]
-        self.tracks = {k: v for k, v in self.tracks.items() if now - v[1] < 0.5}
-        pairs = sorted((float(np.linalg.norm(np.array(h['landmarks_normalized'][0][:2]) - pos)), i, tid)
-                       for i, h in enumerate(hands) for tid, (pos, _) in self.tracks.items())
-        assigned, used = {}, set()
-        for distance, i, tid in pairs:
-            if distance < 0.2 and i not in assigned and tid not in used:
-                assigned[i] = tid
-                used.add(tid)
-        for i, hand in enumerate(hands):
-            if i not in assigned:
-                assigned[i] = self.next_id
-                self.next_id += 1
-            hand['track_id'] = assigned[i]
-            self.tracks[assigned[i]] = (np.array(hand['landmarks_normalized'][0][:2]), now)
+        self._assign_track_ids(hands, now)
         self.frame_id += 1
         packet = {'schema_version': 1, 'frame_id': self.frame_id,
-                  'timestamp_unix_s': captured, 'frame_width': width, 'frame_height': height,
+                  'timestamp_unix_s': captured, 'timestamp_monotonic_s': now,
+                  'frame_width': width, 'frame_height': height,
                   'mirrored': self.mirror, 'inference_ms': round((time.perf_counter()-started)*1000, 2),
                   'landmark_names': NAMES, 'connections': EDGES, 'hands': hands}
         return frame, packet

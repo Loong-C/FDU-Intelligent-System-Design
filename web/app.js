@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 let latest = null, stopped = false, updating = false;
 let recordingPreferenceSet = false;
 let performanceBusy = false, expectedPerformance = null;
+let diagnosticInstance = null, diagnosticKey = null, diagnosticShownAt = 0;
 const prettyNote = value => String(value).replace(/#/g, '♯').replace(/b/g, '♭');
 
 function awaitingPerformance(packet) {
@@ -114,6 +115,9 @@ function boardReason(board) {
 
 function chordMessage(data) {
   const state = data.interaction || {};
+  if (state.selection_valid && state.selection_latched) return '选音保持 · 右手仍可拨弦，换格停留后更新';
+  if (state.selection_valid && state.selection_reason === 'selection_changing') return '正在确认 '+prettyNote(state.candidate_label)+' · 仍可拨响当前音';
+  if (state.selection_valid && state.selection_reason === 'selection_releasing') return '正在确认离区 · 暂时保持当前音';
   if (state.selection_reason === 'selection_temporarily_held') return '短时保留选音 · 可继续拨弦';
   if (state.selection_valid) return state.downstroke_only ? '已选中 · 右手向下拨弦' : '已选中 · 右手可上下拨弦';
   const reason = state.selection_reason || state.reason;
@@ -146,6 +150,9 @@ function renderStrum(data) {
     performance_changed:'设置已切换 · 请重新选音和扫弦',
     layout_requires_calibration:'请先划定选音区和拨弦区',
     stale_or_out_of_order_frame:'画面延迟 · 等待新鲜画面',
+    strum_image_unavailable:'拇指图像位置不可用 · 等待重新识别',
+    strum_frame_size_changed:'画面尺寸已改变 · 从中线上方重新拨弦',
+    strum_board_shift:'板面位置跳动 · 等待下一次清晰下拨',
     ambiguous_hand_identity:'左右手识别冲突',
     hand_identity_changed:'手部身份切换 · 请重新扫弦',
     selection_not_ready:'左手还未选定音',
@@ -169,6 +176,37 @@ function renderStrum(data) {
     : messages[state.strum_reason] || '等待右手扫弦';
   const side = {above:'上侧',below:'下侧',crossing:'中线缓冲带',unarmed:'尚未准备'}[state.strum_state] || '尚未准备';
   $('strumDetail').textContent = side+' · '+(state.strum_point_uv ? (state.strum_in_region ? '指尖在框内' : '指尖在框外') : '未取得指尖位置')+' · 左手保持所选区间';
+  renderDiagnostics(data, messages);
+}
+
+function renderDiagnostics(data, messages) {
+  const diagnostic = data.diagnostics || {}, audio = data.audio || {};
+  if (diagnosticInstance !== data.service_instance_id) {
+    diagnosticInstance = data.service_instance_id;
+    diagnosticKey = null;
+    diagnosticShownAt = 0;
+    $('diagnosticResult').textContent = '等待拨弦';
+  }
+  const result = diagnostic.recent_results?.at(-1);
+  const key = result ? result.frame_id+'-'+result.reason : null;
+  if (result && key !== diagnosticKey && (diagnosticKey === null || Date.now()-diagnosticShownAt >= 2000)) {
+    let message = messages[result.reason] || result.reason;
+    if (result.reason === 'board_or_service_unavailable') message += ' · '+boardReason({reason:result.board_reason});
+    $('diagnosticResult').textContent = 'F'+result.frame_id+' · '+message;
+    diagnosticKey = key;
+    diagnosticShownAt = Date.now();
+  }
+  $('diagnosticCounts').textContent = '识别 '+(diagnostic.generated_events || 0)+' · 已播放 '+(audio.played_events || 0)+
+    ' · 丢弃 '+(audio.dropped_events || 0)+' · 采集至播放 P95 '+fmt(audio.source_to_callback_ms_p95, 0)+' ms';
+  const reasons = Object.entries(diagnostic.reason_frames || {}).filter(([reason]) =>
+    !['strum_waiting_crossing','strum_waiting_start_side','strum_upstroke_rearmed','strum_triggered'].includes(reason));
+  $('diagnosticReasons').textContent = reasons.sort((a,b)=>b[1]-a[1]).slice(0,3)
+    .map(([reason,count])=>(messages[reason] || reason)+' '+count+' 帧').join(' / ') || '暂无受阻采样';
+  $('diagnosticData').textContent = JSON.stringify({
+    ...diagnostic, audio_drop_reasons:audio.drop_reasons || {},
+    source_to_callback_ms_p95:audio.source_to_callback_ms_p95,
+    queue_wait_ms_p95:audio.queue_wait_ms_p95,
+  }, null, 2);
 }
 
 function renderRecording(data) {

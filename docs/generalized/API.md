@@ -26,11 +26,69 @@ Directed-line normal is (-dy, dx), normalized in UV. Positive crossing is down.
 The `flip-u` compatibility transform reflects regions and this normal together.
 
 Optional `chord_frame` and `strum_frame` are convex four-corner polygons in plane
-UV, ordered as local (0,0)/(1,0)/(1,1)/(0,1). When present, chord margins and strum
-distance/speed/jump thresholds use the corresponding region-local unit square.
+UV, ordered as local (0,0)/(1,0)/(1,1)/(0,1). When present, chord margins and musical
+strum speed use the corresponding region-local unit square. With trajectory
+strumming enabled, library defaults check anomalous jumps and maximum speed in board UV.
 Published landmarks and display polygons remain in board UV. Legacy presets
 without these fields retain their original UV units. The compatibility field
 `strum_speed_uv_s` uses region units/s when `strum_frame` is supplied.
+
+Live services set `strum_motion_space="image"`. Anomaly limits then use the
+current thumb's `landmarks_px` divided by the image diagonal, independently of
+the board's arbitrary UV scale and aspect ratio. `max_jump_image_diag` limits
+segments that do not cross the finite axis; `max_speed_image_diag_s` limits all
+segments. Missing/nonfinite/out-of-image points or a changed image size break the
+gesture. Axis intersection remains in board UV, and musical speed/velocity still
+uses region-local units. The library defaults to `"board"`.
+Replay of recordings that predate both `min_velocity` and `strum_motion_space`
+applies the recorded jump and speed limits in the original strum-region units.
+It starts the trajectory after selection and resets it on leaving the tracking
+zone. An explicit replay preset uses the current trajectory rules.
+
+In image mode, the default jump limit is 0.15 diagonals and the speed limit is
+1.5 diagonals/s. A shift of the previous board point greater than
+`max_board_shift_image_diag` (default 0.06) resets the gesture. At the axis,
+the previous thumb pixel is also projected under the current pose. Its motion
+must explain at least half the relative movement perpendicular to the axis and
+agree with the crossing direction.
+
+Live services enable `InteractionConfig.adaptive_grace`. Its effective selection
+and strum grace periods use the greater of the configured base and 2.5 times the
+median of the last ten valid frame intervals, capped at 0.30 seconds. A base of
+zero disables the corresponding grace. Library defaults and historical recordings
+without this option use fixed windows. `min_velocity` defaults to 48, with values
+from 1 through 127. Replay defaults missing historical `min_velocity` to 1.
+
+Live services set `selection_reacquire_s=0.5` (library and historical default 0).
+It permits immediate selection recovery only after a fresh reliable observation
+of the same track in the same cell, within 500 ms of the last observation. It does
+not extend the shorter missing-hand playback grace. Unconfirmed candidates can
+resume only within the selection grace. Recovery cannot backdate selection or
+emit an earlier crossing. Conflicting observations and board/time resets clear
+this memory.
+
+Live `selection_latch=true` retains a confirmed musical selection while the left
+hand is missing or unreliable, independently of the strict-mode grace. It never
+creates hand coordinates. Both leaving the selection and entering another cell
+require continuous reliable observations for `chord_dwell_s`; the old note remains
+valid until that confirmation. Returning to the original cell or a missing/weak
+observation cancels the pending change. Board/service/time/identity errors
+and performance changes clear it. Right-hand freshness and crossing requirements
+are unchanged. State `selection_latched=true` and reason `selection_latched` mean
+this frame is using the held selection. Library/historical default is false.
+
+Event `timestamp_monotonic_s` is the confirmation time. The additive
+`source_timestamp_monotonic_s` identifies the confirming frame's capture time and
+`crossing_timestamp_monotonic_s` estimates the finite-axis crossing time. Audio
+checks source freshness separately from time spent in its queue. Audio snapshots
+add `drop_reasons`, `source_to_callback_ms_p50/p95`, and `queue_wait_ms_p50/p95`.
+
+Packets add `diagnostics` containing `generated_events`, `reason_frames`, the last
+12 significant `recent_results`, `frame_interval_s`, and both effective grace
+periods. Reason counts measure samples, not human attempts. Recordings preserve
+these fields plus `hand_tracking` configuration for ONNX replay. Optical flow
+publishes `landmark_xy_valid` for 21 image points and marks cached model depth and
+world coordinates with `depth_current=false` and `world_landmarks_current=false`.
 
 New presets use **schema_version 2** with `preset_id`, exactly seven `degree_regions`
 (string keys `"1"` through `"7"`), required convex `selection_frame`, `strum`, `axis`,

@@ -9,6 +9,7 @@ from hand_tracking import HandTracker, annotate
 from instrument_geometry import (InstrumentLayout, fuse_hands, overlay_polygons,
                                  raw_to_display_xy, instrument_to_display_xy)
 from instrument_logic import InstrumentLogic
+from interaction_diagnostics import InteractionDiagnostics
 from timing import monotonic_s
 
 
@@ -20,18 +21,24 @@ class PerceptionPipeline:
         self.logic = logic if logic is not None else InstrumentLogic(self.layout)
         self.audio = audio
         self.recent_events = deque(maxlen=32)
+        self.diagnostics = InteractionDiagnostics()
 
     def configuration(self):
         return dict(board=self.board.board.to_dict() if self.board.board else None,
                     tracking=asdict(self.board.config), preset=self.layout.preset.to_dict(),
                     flip_u=self.layout.flip_u, interaction=asdict(self.logic.config),
-                    performance=self.logic.performance.configuration())
+                    performance=self.logic.performance.configuration(),
+                    hand_tracking=self.hands.configuration() if isinstance(self.hands, HandTracker) else None)
 
-    def process(self, raw_frame, timestamp_unix_s=None, timestamp_monotonic_s=None, interaction_enabled=True):
+    def process(self, raw_frame, timestamp_unix_s=None, timestamp_monotonic_s=None, interaction_enabled=True,
+                invalidation_reason='calibration_in_progress'):
         captured = time.time() if timestamp_unix_s is None else timestamp_unix_s
         mono = monotonic_s() if timestamp_monotonic_s is None else timestamp_monotonic_s
         started = time.perf_counter()
-        display, packet = self.hands.process(raw_frame, captured)
+        if isinstance(self.hands, HandTracker):
+            display, packet = self.hands.process(raw_frame, captured, timestamp_monotonic_s=mono)
+        else:
+            display, packet = self.hands.process(raw_frame, captured)
         previous_pose = self.board.export_state()
         instrument = self.board.process(raw_frame, mono)
         instrument['source_frame_id'] = packet['frame_id']
@@ -43,12 +50,13 @@ class PerceptionPipeline:
         if interaction_enabled:
             packet['interaction'], packet['events'] = self.logic.process(packet)
         else:
-            packet['interaction'], packet['events'] = self.logic.invalidate('calibration_in_progress'), []
+            packet['interaction'], packet['events'] = self.logic.invalidate(invalidation_reason), []
         for event in packet['events']:
             self.recent_events.append(event)
             if self.audio is not None:
                 self.audio.submit(event)
         packet['recent_events'] = list(self.recent_events)
+        packet['diagnostics'] = self.diagnostics.update(packet)
         packet['audio'] = self.audio.snapshot() if self.audio is not None else {'status': 'disabled'}
         packet['audio_status'] = packet['audio']['status']
         return display, packet
