@@ -157,12 +157,14 @@ class ArucoBoardTracker:
         self.last_valid_H = self.last_valid_inverse = self.last_valid_mono_time = None
         self.last_time = None
         self.pending = None
+        self.prediction_shift_px = None
         self.legacy.reset()
 
     def export_state(self):
         return dict(last_valid_H=None if self.last_valid_H is None else self.last_valid_H.tolist(),
                     last_valid_inverse=None if self.last_valid_inverse is None else self.last_valid_inverse.tolist(),
                     last_valid_mono_time=self.last_valid_mono_time, last_time=self.last_time,
+                    prediction_shift_px=self.prediction_shift_px,
                     pending=None if self.pending is None else [self.pending[0].tolist(), self.pending[1], self.pending[2]])
 
     def restore_state(self, state, time_offset=0.):
@@ -184,6 +186,14 @@ class ArucoBoardTracker:
         if state.get('pending') is not None:
             p, t, n = state['pending']
             self.pending = (np.asarray(p, dtype=float), t+time_offset, n)
+        # Older snapshots only stored the reliable pose.
+        default_shift = [0., 0.] if self.last_valid_inverse is not None and self.pending is None else None
+        shift = state.get('prediction_shift_px', default_shift)
+        if shift is not None:
+            shift = np.asarray(shift, dtype=float)
+            if shift.shape != (2,) or not np.isfinite(shift).all():
+                raise ValueError('Invalid replay prediction shift')
+            self.prediction_shift_px = shift.tolist()
 
     def _legacy_process(self, frame, now):
         result = self.legacy.process(frame, now)
@@ -347,28 +357,31 @@ class ArucoBoardTracker:
         # Never refresh the reliable timestamp from a predicted pose.
         recoverable = ('missing_or_too_small_markers', 'single_marker_extrapolation',
                        'insufficient_spatial_coverage', 'unstable_or_extreme_perspective')
-        if (q['status'] != 'valid' and not hard_failure and reason in recoverable and
+        if (self.prediction_shift_px is not None and reason in recoverable and
                 self.last_valid_mono_time is not None and
                 0 <= now-self.last_valid_mono_time <= c.prediction_s and c.prediction_s > 0):
-            predicted = self.last_valid_inverse.copy()
-            acceptable = True
+            shift = self.prediction_shift_px
             if usable:
-                keys = sorted(usable)
-                known = np.concatenate([board.markers[k]['corners_uv'] for k in keys])
-                observed = np.concatenate([usable[k] for k in keys])
-                expected = project(known, predicted)
-                if expected is None:
-                    acceptable = False
-                else:
-                    delta = observed-expected
-                    shift = np.median(delta, axis=0)
-                    acceptable = (np.linalg.norm(shift) <= .1*np.hypot(*raw_frame.shape[:2]) and
-                                  np.sqrt(np.mean(np.sum((delta-shift)**2, axis=1))) <= c.ransac_px)
-                    predicted = np.array([[1., 0., shift[0]], [0., 1., shift[1]], [0., 0., 1.]]) @ predicted
-            if acceptable:
-                inverse, H = predicted, np.linalg.inv(predicted)
+                expected = project(uv, self.last_valid_inverse)
+                shift = None
+                if expected is not None:
+                    delta = px-expected
+                    offset = np.median(delta, axis=0)
+                    if (np.linalg.norm(offset) <= .1*np.hypot(*raw_frame.shape[:2]) and
+                            np.sqrt(np.mean(np.sum((delta-offset)**2, axis=1))) <= c.ransac_px):
+                        shift = offset.tolist()
+            if shift is not None:
+                self.prediction_shift_px = shift
+                translation = np.array([[1., 0., shift[0]], [0., 1., shift[1]], [0., 0., 1.]])
+                inverse = translation @ self.last_valid_inverse
+                H = np.linalg.inv(inverse)
                 q.update(status='predicted', age_s=now-self.last_valid_mono_time,
                          prediction_method='recent_pose_visible_marker_translation')
+        if q['status'] == 'valid':
+            self.prediction_shift_px = [0., 0.]
+        elif q['status'] != 'predicted':
+            # After contradictory evidence, a blank frame cannot restore permission to play.
+            self.prediction_shift_px = None
         q['reason'] = reason
         return dict(status=q['status'], reason=reason, dictionary=board.dictionary, board_id=board.board_id,
                     tracking_mode='registered_corners', required_ids=sorted(board.markers), visible_ids=sorted(counts),

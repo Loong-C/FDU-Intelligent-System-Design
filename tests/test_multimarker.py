@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock
 import cv2 as cv
 import numpy as np
-from aruco_tracking import ArucoBoardTracker
+from aruco_tracking import ArucoBoardTracker, TrackingConfig
 from board_definition import BoardDefinition
 from instrument_geometry import project
 from tests.helpers import marker_image
@@ -11,6 +11,45 @@ from tests.plane_fixtures import six_marker_board, render_board, DEFAULT_INVERSE
 
 
 class MultiMarkerTests(unittest.TestCase):
+    def test_blank_frame_keeps_last_marker_translation_until_deadline(self):
+        config = TrackingConfig(prediction_s=.3)
+        tracker = ArucoBoardTracker(board=six_marker_board(), config=config)
+        tracker.process(render_board(), 10.)
+        moved = DEFAULT_INVERSE.copy()
+        moved[1, 2] += 90
+        translated = tracker.process(render_board(inverse=moved, visible=[4]), 10.1)
+        self.assertEqual(translated['status'], 'predicted')
+        fixed_thumb = [[568., 390.]]
+        thumb_uv = project(fixed_thumb, translated['homography_camera_to_instrument'])
+        np.testing.assert_allclose(thumb_uv, [[.78, .42]], atol=.005)
+
+        replay = ArucoBoardTracker(board=six_marker_board(), config=config)
+        replay.restore_state(json.loads(json.dumps(tracker.export_state())), time_offset=-9.)
+        blank = render_board(visible=[])
+        for current, start in ((tracker, 10.), (replay, 1.)):
+            result = current.process(blank, start+.29)
+            self.assertEqual(result['status'], 'predicted')
+            np.testing.assert_allclose(project(fixed_thumb, result['homography_camera_to_instrument']), thumb_uv)
+            self.assertAlmostEqual(result['homography_age_s'], .29)
+            self.assertEqual(current.process(blank, start+.31)['status'], 'lost')
+
+    def test_blank_frame_cannot_reenable_prediction_after_inconsistent_markers(self):
+        moved = DEFAULT_INVERSE.copy()
+        moved[0, 2] += 350
+        size = (1400, 720)
+        blank = render_board(visible=[], size=size)
+        for visible in ([4], None):
+            with self.subTest(visible=visible):
+                config = TrackingConfig(prediction_s=.3)
+                tracker = ArucoBoardTracker(board=six_marker_board(), config=config)
+                self.assertEqual(tracker.process(render_board(size=size), 1.)['status'], 'valid')
+                rejected = tracker.process(render_board(inverse=moved, visible=visible, size=size), 1.02)
+                self.assertEqual(rejected['status'], 'degraded')
+                replay = ArucoBoardTracker(board=six_marker_board(), config=config)
+                replay.restore_state(tracker.export_state())
+                for current in (tracker, replay):
+                    self.assertEqual(current.process(blank, 1.04)['status'], 'held')
+
     def test_coverage_is_independent_of_drawn_region_outline(self):
         board = six_marker_board()
         expanded = BoardDefinition('expanded', board.markers,

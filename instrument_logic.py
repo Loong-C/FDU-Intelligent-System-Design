@@ -236,6 +236,9 @@ class InstrumentLogic:
             return self._state('hand_identity_changed'), []
         self.roles = new_roles
         by_role = dict(zip(roles, hands))
+        if (self.chord_reason == 'selection_temporarily_held' and
+                now - self.last_selection_time > c.selection_grace_s):
+            self._reset()
         previous_selection = self.chord_valid
         previous_track = self.left_track
         self._chord(by_role.get('Left'), now)

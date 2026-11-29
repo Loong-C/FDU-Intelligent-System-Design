@@ -44,10 +44,10 @@ class SyntheticHandTracker:
         right_target = (project([[.5, v]], np.linalg.inv(frame_transform(self.layout.preset.strum_frame)))[0]
                         if self.layout.preset.strum_frame is not None else np.mean(self.layout.preset.axis, axis=0)+[0, v-.5])
         for role, (u, y), tid in (('Left', left_target, 1), ('Right', right_target, 2)):
-            # Both roles use the index fingertip as their default interaction point.
+            # Place the selection index tip and strumming thumb tip on their scripted paths.
             offsets = np.array([[0., .10]] + [[(finger-2)*.025, .07-joint*.025]
                                for finger in range(5) for joint in range(4)])
-            reference = offsets[8]
+            reference = offsets[8 if role == 'Left' else 4]
             uv = offsets - reference + [u, y]
             if self.layout.flip_u:
                 uv[:, 0] = 1 - uv[:, 0]

@@ -29,6 +29,23 @@ class TemporalStrumTests(unittest.TestCase):
         self.assertEqual(state['selection_reason'], 'selection_temporarily_held')
         self.assertFalse(self.step(.31, left=None)[0]['selection_valid'])
 
+    def test_left_returns_within_selection_grace(self):
+        self.step(.20, left=None)
+        state, events = self.step(.28, right=(.78, .7))
+        self.assertTrue(state['selection_valid'])
+        self.assertEqual([event['direction'] for event in events], ['down'])
+
+    def test_left_returns_after_selection_grace(self):
+        self.step(.20, left=None)
+        state, events = self.step(.32, right=(.78, .7))
+        self.assertFalse(state['selection_valid'])
+        self.assertEqual(state['selection_reason'], 'dwelling')
+        self.assertEqual(events, [])
+        state, events = self.step(.43, right=(.78, .3))
+        self.assertTrue(state['selection_valid'])
+        self.assertEqual(events, [])
+        self.assertEqual([event['direction'] for event in self.step(.53, right=(.78, .7))[1]], ['down'])
+
     def test_predicted_pose_allows_motion_without_fabricating_events(self):
         self.assertEqual(self.step(.16, board='predicted')[1], [])
         self.assertEqual(len(self.step(.23, board='predicted', right=(.78,.7))[1]), 1)

@@ -115,7 +115,7 @@ function boardReason(board) {
 function chordMessage(data) {
   const state = data.interaction || {};
   if (state.selection_reason === 'selection_temporarily_held') return '短时保留选音 · 可继续拨弦';
-  if (state.selection_valid) return '已选中 · 右手大拇指向下拨弦';
+  if (state.selection_valid) return state.downstroke_only ? '已选中 · 右手向下拨弦' : '已选中 · 右手可上下拨弦';
   const reason = state.selection_reason || state.reason;
   const messages = {
     board_or_service_unavailable: '板面定位未就绪 · 请让至少两枚标记清晰可见',
