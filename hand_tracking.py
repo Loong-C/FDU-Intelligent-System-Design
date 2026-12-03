@@ -1,6 +1,6 @@
 """OpenCV Zoo inference and a reusable, JSON-compatible landmark contract."""
 from pathlib import Path
-from hand_continuity import HandContinuity, palm_points, reliable
+from hand_continuity import HandContinuity, palm_points, reliable, same_image_palm
 from timing import monotonic_s
 import sys
 import time
@@ -24,15 +24,17 @@ EDGES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
 
 class HandTracker:
     def __init__(self, palm_threshold=0.6, hand_threshold=0.8, max_hands=2, mirror=True, continuity_s=0.,
-                 confidence_min=.8, handedness_min=.6):
+                 confidence_min=.8, handedness_min=.6, disambiguate_roles=False):
         self.palm = MPPalmDet(str(ROOT / 'models/palm_detection_mediapipe_2023feb.onnx'),
                               scoreThreshold=palm_threshold, nmsThreshold=0.3)
         self.pose = MPHandPose(str(ROOT / 'models/handpose_estimation_mediapipe_2023feb.onnx'),
                                confThreshold=hand_threshold)
         self.max_hands, self.mirror = max_hands, mirror
         self.confidence_min, self.handedness_min = confidence_min, handedness_min
+        self.disambiguate_roles = bool(disambiguate_roles)
         self._configuration = dict(palm_threshold=palm_threshold, hand_threshold=hand_threshold,
-                                   max_hands=max_hands, continuity_s=continuity_s)
+                                   max_hands=max_hands, continuity_s=continuity_s,
+                                   disambiguate_roles=self.disambiguate_roles)
         self.continuity = HandContinuity(continuity_s, confidence_min, handedness_min) if continuity_s > 0 else None
         self.tracks, self.next_id, self.frame_id = {}, 1, 0
 
@@ -46,6 +48,53 @@ class HandTracker:
         self.tracks.clear()
         if self.continuity is not None:
             self.continuity = HandContinuity(self.continuity.grace_s, confidence_min, handedness_min)
+
+    def _disambiguate_roles(self, hands, now):
+        """Resolve back-of-hand handedness flips using recent tracks and clear spatial separation."""
+        if not self.disambiguate_roles or not hands:
+            return
+        previous = {role: track for role, track in self.tracks.items() if 0 < now-track[2] < .5}
+        if len(hands) == 2:
+            a, b = hands
+            if a['handedness'] != b['handedness'] or same_image_palm(a, b):
+                return
+            pa, pb = palm_points(a, 'landmarks_normalized'), palm_points(b, 'landmarks_normalized')
+            ca, cb = pa.mean(axis=0), pb.mean(axis=0)
+            if float(np.linalg.norm(ca - cb)) < .12:
+                return
+            left_idx = None
+            if previous:
+                cost_ab = ((float(np.sqrt(np.mean(np.sum((pa - previous['Left'][1])**2, axis=1)))) if 'Left' in previous else 0.) +
+                           (float(np.sqrt(np.mean(np.sum((pb - previous['Right'][1])**2, axis=1)))) if 'Right' in previous else 0.))
+                cost_ba = ((float(np.sqrt(np.mean(np.sum((pb - previous['Left'][1])**2, axis=1)))) if 'Left' in previous else 0.) +
+                           (float(np.sqrt(np.mean(np.sum((pa - previous['Right'][1])**2, axis=1)))) if 'Right' in previous else 0.))
+                if cost_ab + .03 < cost_ba:
+                    left_idx = 0
+                elif cost_ba + .03 < cost_ab:
+                    left_idx = 1
+            if left_idx is None:
+                if abs(float(ca[0] - cb[0])) < .12:
+                    return
+                # Facing camera: mirrored display puts anatomical Left on the left (smaller x).
+                left_idx = 0 if (ca[0] < cb[0]) == self.mirror else 1
+            for idx, role in ((left_idx, 'Left'), (1 - left_idx, 'Right')):
+                if hands[idx]['handedness'] != role:
+                    hands[idx]['handedness'] = role
+                    hands[idx]['handedness_score'] = max(float(hands[idx]['handedness_score']), self.handedness_min)
+                    hands[idx]['handedness_disambiguated'] = True
+        elif len(hands) == 1 and previous:
+            hand = hands[0]
+            role = hand['handedness']
+            other = 'Right' if role == 'Left' else 'Left'
+            if other not in previous:
+                return
+            points = palm_points(hand, 'landmarks_normalized')
+            d_other = float(np.sqrt(np.mean(np.sum((points - previous[other][1])**2, axis=1))))
+            d_own = float(np.sqrt(np.mean(np.sum((points - previous[role][1])**2, axis=1)))) if role in previous else float('inf')
+            if d_other < .07 and d_own > .18:
+                hand['handedness'] = other
+                hand['handedness_score'] = max(float(hand['handedness_score']), self.handedness_min)
+                hand['handedness_disambiguated'] = True
 
     def _assign_track_ids(self, hands, now):
         # Anatomical role and palm geometry must agree. Retire the ID on an ambiguous crossing.
@@ -127,6 +176,7 @@ class HandTracker:
                 'landmarks_normalized': (screen / [width, height, width]).tolist(),
                 'landmarks_world_m': world.tolist(),
             })
+        self._disambiguate_roles(hands, now)
         if self.continuity is not None:
             hands = self.continuity.update(frame, hands, now)[:self.max_hands]
         self._assign_track_ids(hands, now)

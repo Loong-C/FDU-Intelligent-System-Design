@@ -1,7 +1,10 @@
 """Platform camera adapters. Importing on Linux never imports Windows enumeration."""
 import sys
+import threading
+import time
 from pathlib import Path
 import cv2 as cv
+from timing import monotonic_s
 
 
 def cameras(backend=None):
@@ -40,3 +43,54 @@ def open_camera(index, name, backend='auto', width=640, height=480, gstreamer=No
                 return cap, first
         cap.release()  # Release before trying the next backend.
     raise RuntimeError(f'Cannot open camera/source {name}; check connection, backend and device ownership.')
+
+
+class LatestFrameGrabber:
+    """Drain live camera buffers on a daemon thread so perception always processes the newest frame."""
+    def __init__(self, cap, initial_frame=None, initial_unix_s=None, initial_mono_s=None):
+        self.cap = cap
+        self._cond = threading.Condition()
+        self._stop = False
+        self._seq = 0
+        self._read_seq = 0
+        self._latest = None
+        if initial_frame is not None:
+            self._seq = 1
+            self._latest = (True, initial_frame,
+                            time.time() if initial_unix_s is None else initial_unix_s,
+                            monotonic_s() if initial_mono_s is None else initial_mono_s)
+        self._thread = threading.Thread(target=self._loop, name='camera-grabber', daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop:
+            ok, frame = self.cap.read()
+            captured, mono = time.time(), monotonic_s()
+            with self._cond:
+                if self._stop:
+                    break
+                self._seq += 1
+                self._latest = (bool(ok and frame is not None), frame if ok else None, captured, mono)
+                self._cond.notify_all()
+            if not ok or frame is None:
+                time.sleep(.05)
+
+    def read(self, timeout=.5):
+        with self._cond:
+            if self._seq == self._read_seq and not self._stop:
+                self._cond.wait(timeout=timeout)
+            if self._latest is None or self._seq == self._read_seq:
+                return False, None, time.time(), monotonic_s()
+            self._read_seq = self._seq
+            return self._latest
+
+    def getBackendName(self):
+        return self.cap.getBackendName()
+
+    def release(self):
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self.cap.release()

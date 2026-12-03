@@ -163,6 +163,19 @@ class InstrumentLayout:
         normal = np.array([-tangent[1], tangent[0]])/np.linalg.norm(tangent)
         return .5+float(np.dot(self.strum_motion_point(point)-a, normal))
 
+    def strum_normal_board_points(self, step=.1):
+        """Two board-UV points ordered along the positive (downstroke) strum normal."""
+        a, b = self._axis
+        tangent = b-a
+        normal = np.array([-tangent[1], tangent[0]])/np.linalg.norm(tangent)
+        mid = .5*(a+b)
+        pair = np.array([mid, mid+step*normal], dtype=np.float64)
+        if self._strum_transform is not None:
+            pair = project(pair, np.linalg.inv(self._strum_transform))
+            if pair is None:
+                return None
+        return np.array([self.local(p) for p in pair], dtype=np.float64)
+
     def _polygon(self, x0, x1, y0, y1):
         return [list(self.local(p)) for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
 

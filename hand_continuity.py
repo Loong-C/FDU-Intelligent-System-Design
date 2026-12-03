@@ -49,8 +49,9 @@ class HandContinuity:
         if back is None or back_ok is None:
             return None
         moved = target.reshape(-1, 2)
+        fb_limit = max(2.5, .004*np.hypot(width, height))
         valid = (np.asarray(old['landmark_xy_valid']) & finite & (ok.ravel() != 0) & (back_ok.ravel() != 0) &
-                 (np.linalg.norm(back.reshape(-1, 2)-points, axis=1) < 1.5) &
+                 (np.linalg.norm(back.reshape(-1, 2)-points, axis=1) < fb_limit) &
                  (moved[:, 0] >= 0) & (moved[:, 0] < width) & (moved[:, 1] >= 0) & (moved[:, 1] < height))
         required = [*PALM_NODES, ACTIVE_TIP[old['handedness']]]
         if valid.sum() < 7 or not valid[required].all():

@@ -19,7 +19,7 @@ from board_calibration import CalibrationSessions, calibrated_preset_path
 from instrument_preset import InstrumentPreset
 from instrument_logic import InstrumentLogic, InteractionConfig
 from audio_engine import AudioEngine, MockAudioBackend, SoundDeviceBackend
-from camera_sources import cameras, open_camera
+from camera_sources import LatestFrameGrabber, cameras, open_camera
 from recording import Recorder
 from timing import monotonic_s
 from music import Performance
@@ -133,7 +133,14 @@ class Service:
             except ValueError as exc:
                 self.layout_error = str(exc)
             layout = InstrumentLayout(flip_u=self.args.layout == 'flip-u', preset=preset)
-            tracking_data = {'prediction_s': .30} if not self.args.demo else {}
+            tracking_data = ({
+                'prediction_s': .40,
+                'marker_prediction_s': 1.20,
+                'min_inlier_ratio': .50,
+                'max_rmse_px': 2.5,
+                'min_coverage': .04,
+                'min_spread_ratio': .025,
+            } if not self.args.demo else {})
             if self.args.tracking_config:
                 with open(self.args.tracking_config, encoding='utf-8') as file:
                     tracking_data.update(json.load(file))
@@ -150,10 +157,13 @@ class Service:
             else:
                 tracker = HandTracker(self.args.palm_threshold, self.args.hand_threshold,
                                       mirror=not self.args.no_mirror, continuity_s=.18,
-                                      confidence_min=config.confidence_min, handedness_min=config.handedness_min)
+                                      confidence_min=config.confidence_min, handedness_min=config.handedness_min,
+                                      disambiguate_roles=True)
                 cap, frame = open_camera(self.index, self.camera_name, self.args.backend,
                                          self.args.width, self.args.height, self.args.gstreamer, self.args.video)
                 self.backend_name = cap.getBackendName()
+                if not self.args.video:
+                    cap = LatestFrameGrabber(cap, frame, time.time(), monotonic_s())
             audio_mode = self.args.audio or ('mock' if self.args.demo else 'sounddevice')
             device = self.args.audio_device
             device = int(device) if device and device.isdigit() else device
@@ -165,8 +175,15 @@ class Service:
             deadline = time.monotonic() + self.args.duration if self.args.duration else None
             first = True
             while not self.stop.is_set() and (deadline is None or time.monotonic() < deadline):
-                if not self.args.demo and not first:
-                    ok, frame = cap.read()
+                if not self.args.demo:
+                    if isinstance(cap, LatestFrameGrabber):
+                        ok, frame, captured, mono = cap.read(timeout=.5)
+                    else:
+                        if not first:
+                            ok, frame = cap.read()
+                        else:
+                            ok = True
+                        captured, mono = time.time(), monotonic_s()
                     if not ok or frame is None:
                         if self.args.video:
                             break
@@ -176,8 +193,9 @@ class Service:
                             raise RuntimeError('Camera disconnected; restart after reconnecting.')
                         self.stop.wait(.1)
                         continue
+                else:
+                    captured, mono = time.time(), monotonic_s()
                 first, failed = False, 0
-                captured, mono = time.time(), monotonic_s()
                 with self.pipeline_lock:
                     self.calibrating = self.calibration.active()
                     display, packet = self.pipeline.process(
@@ -216,7 +234,13 @@ class Service:
             data.setdefault('selection_grace_s', .18)
             data.setdefault('selection_reacquire_s', .5)
             data.setdefault('selection_latch', True)
+            data.setdefault('selection_release_s', .45)
+            data.setdefault('board_latch_hold_s', .50)
             data.setdefault('strum_motion_space', 'image')
+            data.setdefault('strum_detection_mode', 'hybrid')
+            data.setdefault('max_jump_image_diag', .25)
+            data.setdefault('max_speed_image_diag_s', 3.5)
+            data.setdefault('strum_tracking_margin', .45)
             data.setdefault('downstroke_only', True)
             data.setdefault('strum_gap_s', .15)
             data.setdefault('adaptive_grace', True)

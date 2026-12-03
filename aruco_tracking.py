@@ -110,6 +110,7 @@ from board_definition import BoardDefinition
 class TrackingConfig:
     hold_s: float = .25
     prediction_s: float = 0.
+    marker_prediction_s: float = 0.
     ransac_px: float = 3.
     max_rmse_px: float = 2.
     min_inlier_ratio: float = .8
@@ -123,7 +124,8 @@ class TrackingConfig:
     recovery_s: float = .10
 
     def __post_init__(self):
-        if not all(np.isfinite(v) and (v >= 0 if k in ('hold_s', 'prediction_s') else v > 0) for k, v in vars(self).items()):
+        if not all(np.isfinite(v) and (v >= 0 if k in ('hold_s', 'prediction_s', 'marker_prediction_s') else v > 0)
+                   for k, v in vars(self).items()):
             raise ValueError('Tracking thresholds must be finite and positive')
         if self.min_inlier_ratio > 1 or self.min_coverage > 1 or self.min_spread_ratio > 1:
             raise ValueError('Tracking ratios must not exceed 1')
@@ -347,7 +349,8 @@ class ArucoBoardTracker:
             if H is None and self.last_valid_mono_time is not None:
                 age = now-self.last_valid_mono_time
                 q['age_s'] = age
-                if age <= max(c.hold_s, c.prediction_s):
+                max_hold = max(c.hold_s, c.prediction_s, c.marker_prediction_s if usable else 0.)
+                if age <= max_hold:
                     q['status'] = 'held'
                     H, inverse = self.last_valid_H, self.last_valid_inverse
                 else:
@@ -357,9 +360,13 @@ class ArucoBoardTracker:
         # Never refresh the reliable timestamp from a predicted pose.
         recoverable = ('missing_or_too_small_markers', 'single_marker_extrapolation',
                        'insufficient_spatial_coverage', 'unstable_or_extreme_perspective')
+        if c.marker_prediction_s > 0:
+            recoverable = recoverable + ('inconsistent_correspondences_or_reprojection',
+                                         'inconsistent_marker_correspondences')
+        pred_window = max(c.prediction_s, c.marker_prediction_s) if usable else c.prediction_s
         if (self.prediction_shift_px is not None and reason in recoverable and
                 self.last_valid_mono_time is not None and
-                0 <= now-self.last_valid_mono_time <= c.prediction_s and c.prediction_s > 0):
+                0 <= now-self.last_valid_mono_time <= pred_window and pred_window > 0):
             shift = self.prediction_shift_px
             if usable:
                 expected = project(uv, self.last_valid_inverse)
@@ -367,9 +374,31 @@ class ArucoBoardTracker:
                 if expected is not None:
                     delta = px-expected
                     offset = np.median(delta, axis=0)
-                    if (np.linalg.norm(offset) <= .1*np.hypot(*raw_frame.shape[:2]) and
-                            np.sqrt(np.mean(np.sum((delta-offset)**2, axis=1))) <= c.ransac_px):
+                    residuals = np.sqrt(np.sum((delta-offset)**2, axis=1))
+                    diag = np.hypot(*raw_frame.shape[:2])
+                    if (np.linalg.norm(offset) <= .1*diag and
+                            np.sqrt(np.mean(residuals**2)) <= c.ransac_px):
                         shift = offset.tolist()
+                    elif c.marker_prediction_s > 0 and len(usable) >= 2:
+                        # Allow clean visible markers to sustain translation when another marker suffers glare.
+                        prev_shift = np.asarray(self.prediction_shift_px, dtype=float)
+                        candidates = []
+                        for m_delta in delta.reshape(-1, 4, 2):
+                            m_offset = np.median(m_delta, axis=0)
+                            m_rmse = np.sqrt(np.mean(np.sum((m_delta-m_offset)**2, axis=1)))
+                            if m_rmse <= c.ransac_px and np.linalg.norm(m_offset) <= .1*diag:
+                                candidates.append((float(np.linalg.norm(m_offset-prev_shift)), m_offset, m_delta))
+                        if candidates:
+                            candidates.sort(key=lambda item: item[0])
+                            best_dist, best_offset, _ = candidates[0]
+                            if best_dist <= .06*diag:
+                                agreeing = [m_delta for _, m_offset, m_delta in candidates
+                                            if np.linalg.norm(m_offset-best_offset) <= c.ransac_px]
+                                good_delta = np.vstack(agreeing)
+                                good_offset = np.median(good_delta, axis=0)
+                                if (np.linalg.norm(good_offset) <= .1*diag and
+                                        np.sqrt(np.mean(np.sum((good_delta-good_offset)**2, axis=1))) <= c.ransac_px):
+                                    shift = good_offset.tolist()
             if shift is not None:
                 self.prediction_shift_px = shift
                 translation = np.array([[1., 0., shift[0]], [0., 1., shift[1]], [0., 0., 1.]])

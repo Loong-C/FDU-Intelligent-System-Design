@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import math
 from statistics import median
 import numpy as np
-from instrument_geometry import InstrumentLayout, display_to_raw_xy, project
+from instrument_geometry import InstrumentLayout, display_to_raw_xy, instrument_to_display_xy, project
 from music import Performance, LEGACY_DEGREES, LEGACY_NOTES
 from timing import monotonic_s
 
@@ -43,6 +43,14 @@ class InteractionConfig:
     max_jump_image_diag: float = .15
     max_speed_image_diag_s: float = 1.5
     max_board_shift_image_diag: float = .06
+    selection_release_s: float | None = None
+    board_latch_hold_s: float = 0.
+    strum_detection_mode: str = 'axis'
+    relative_trigger_amp: float = .28
+    relative_rearm_amp: float = .18
+    relative_min_speed: float = 1.0
+    relative_full_speed: float = 6.0
+    relative_smoothing: float = .65
 
     def __post_init__(self):
         values = [v for v in vars(self).values() if isinstance(v, (float, int))]
@@ -58,6 +66,11 @@ class InteractionConfig:
         if (not 0 <= self.selection_grace_s <= .3 or not 0 <= self.strum_gap_s <= .3 or
                 not 0 <= self.selection_reacquire_s <= .5):
             raise ValueError('Invalid temporal grace')
+        if (self.selection_release_s is not None and
+                (type(self.selection_release_s) not in (int, float) or not 0 < self.selection_release_s <= 2.)):
+            raise ValueError('Invalid selection_release_s')
+        if type(self.board_latch_hold_s) not in (int, float) or not 0 <= self.board_latch_hold_s <= 2.:
+            raise ValueError('Invalid board_latch_hold_s')
         if type(self.adaptive_grace) is not bool or type(self.min_velocity) is not int or not 1 <= self.min_velocity <= 127:
             raise ValueError('Invalid adaptive grace or MIDI velocity floor')
         if type(self.downstroke_only) is not bool:
@@ -68,6 +81,12 @@ class InteractionConfig:
                 any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                     for value in (self.max_jump_image_diag, self.max_speed_image_diag_s, self.max_board_shift_image_diag))):
             raise ValueError('Invalid strum motion space or image thresholds')
+        if (self.strum_detection_mode not in ('axis', 'relative', 'hybrid') or
+                any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                    for value in (self.relative_trigger_amp, self.relative_rearm_amp,
+                                  self.relative_min_speed, self.relative_full_speed, self.relative_smoothing)) or
+                self.relative_full_speed <= self.relative_min_speed or self.relative_smoothing > 1.):
+            raise ValueError('Invalid relative strum detection settings')
         if not self.chord_nodes or any(i not in range(21) for i in self.chord_nodes) or self.strum_node not in range(21):
             raise ValueError('Landmark indices must be in 0..20')
         if (type(self.strum_path_enabled) is not bool or not 0 <= self.strum_tracking_margin <= .5 or
@@ -101,11 +120,12 @@ class InstrumentLogic:
         self.frame_intervals = deque(maxlen=10)
         self.frame_interval_s = None
         self.last_event_time = -math.inf
+        self.last_board_valid_time = None
         self.current_chord = None
         self.roles = {}
         self._reset()
 
-    def _reset_strum(self):
+    def _reset_axis_strum(self):
         self.previous = self.anchor = None
         self.axis_side = None
         self.axis_contact = None
@@ -113,10 +133,17 @@ class InstrumentLogic:
         self.strum_missing = False
         self.strum_state = 'unarmed'
 
-    def _reset(self, *, selection_memory=None):
+    def _reset_strum(self):
+        self._reset_axis_strum()
+        self.rel_state = 'armed'
+        self.rel_smoothed = self.rel_trough = self.rel_peak = None
+        self.rel_prev_time = self.rel_tid = None
+
+    def _reset(self, *, selection_memory=None, suspended_latch=None):
         if self.config.selection_latch:
             self.current_chord = None
         self.selection_memory = selection_memory
+        self.suspended_latch = suspended_latch
         self.selection_changes = deque()
         self.candidate = self.candidate_since = self.left_track = None
         self.chord_valid = False
@@ -164,8 +191,11 @@ class InstrumentLogic:
                 'frame_interval_s': self.frame_interval_s,
                 'effective_selection_grace_s': self._grace(self.config.selection_grace_s),
                 'effective_strum_gap_s': self._grace(self.config.strum_gap_s),
-                'strum_reason': self.strum_reason or reason or ('strum_waiting_crossing' if self.anchor else 'strum_waiting_start_side'),
-                'strum_state': self.strum_state, 'last_event_id': self.event_id,
+                'strum_reason': self.strum_reason or reason or (
+                    'strum_waiting_crossing' if (self.anchor or (self.config.strum_detection_mode != 'axis' and self.rel_smoothed is not None))
+                    else 'strum_waiting_start_side'),
+                'strum_state': self.strum_state, 'strum_detection_mode': self.config.strum_detection_mode,
+                'last_event_id': self.event_id,
                 'reason': reason, 'strum_speed_uv_s': speed}
 
     def invalidate(self, reason='camera_unavailable'):
@@ -285,12 +315,15 @@ class InstrumentLogic:
             return
         if self.candidate_since is None or self.candidate != detected:
             self.candidate, self.candidate_since = detected, now
+        dwell = (self.config.selection_release_s
+                 if detected is None and self.config.selection_release_s is not None
+                 else self.config.chord_dwell_s)
         elapsed = now - self.candidate_since
-        self.chord_dwell_progress = min(1., elapsed / self.config.chord_dwell_s)
-        if elapsed < self.config.chord_dwell_s - 1e-9:
+        self.chord_dwell_progress = min(1., elapsed / dwell)
+        if elapsed < dwell - 1e-9:
             self.chord_reason = 'selection_releasing' if detected is None else 'selection_changing'
             return
-        self._confirm_selection(detected, self.candidate_since + self.config.chord_dwell_s)
+        self._confirm_selection(detected, self.candidate_since + dwell)
         self.chord_reason = 'selected' if self.chord_valid else 'outside_chord_regions'
         self.chord_dwell_progress = 1. if self.chord_valid else 0.
         self.candidate_since = None
@@ -340,6 +373,126 @@ class InstrumentLogic:
         self.axis_side = side
         self.axis_contact = None
 
+    def _relative_thumb_value(self, right, packet):
+        """Hand-normalized thumb projection along the board's display-space downward strum normal."""
+        if right is None or right.get('interaction_eligible') is False:
+            return None
+        frame_size = (packet.get('frame_width'), packet.get('frame_height'))
+        mirrored = packet.get('mirrored')
+        if not all(type(n) is int and n > 0 for n in frame_size) or type(mirrored) is not bool:
+            return None
+        try:
+            points = np.asarray(right['landmarks_px'], dtype=np.float64)
+            if points.shape not in ((21, 2), (21, 3)):
+                return None
+            if 'landmark_xy_valid' in right:
+                valid = np.asarray(right['landmark_xy_valid'])
+                if valid.shape != (21,) or valid.dtype != np.bool_ or not valid[[0, 5, 9, self.config.strum_node]].all():
+                    return None
+            wrist, mcp5, mcp9, tip = points[0, :2], points[5, :2], points[9, :2], points[self.config.strum_node, :2]
+            if not np.isfinite([wrist, mcp5, mcp9, tip]).all():
+                return None
+            palm_span = max(float(np.linalg.norm(mcp5 - wrist)), float(np.linalg.norm(mcp9 - wrist)))
+            if palm_span < 12.:
+                return None
+            pair_uv = self.layout.strum_normal_board_points()
+            if pair_uv is None:
+                return None
+            pair_px = instrument_to_display_xy(
+                pair_uv, packet.get('instrument', {}).get('homography_instrument_to_camera'),
+                frame_size[0], mirrored)
+            if pair_px is None or not np.isfinite(pair_px).all():
+                return None
+            axis_vec = pair_px[1] - pair_px[0]
+            norm = float(np.linalg.norm(axis_vec))
+            if norm < 1e-6:
+                return None
+            down_dir = axis_vec / norm
+            return float(np.dot(tip - wrist, down_dir)) / palm_span
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _update_relative_strum(self, rel_val, now, tid, in_zone, max_segment_s):
+        """Causal wrist-relative downstroke detector; returns (triggered_speed, rearmed)."""
+        c = self.config
+        if rel_val is None:
+            self.rel_smoothed = self.rel_trough = self.rel_peak = None
+            self.rel_prev_time = self.rel_tid = None
+            return None, False
+        if (self.rel_smoothed is None or self.rel_prev_time is None or
+                self.rel_tid != tid or now - self.rel_prev_time > max_segment_s + 1e-9):
+            self.rel_smoothed = self.rel_trough = self.rel_peak = rel_val
+            self.rel_state = 'armed'
+            self.rel_prev_time = now
+            self.rel_tid = tid
+            return None, False
+        dt = now - self.rel_prev_time
+        if dt <= 0:
+            return None, False
+        prev_smoothed = self.rel_smoothed
+        smoothed = c.relative_smoothing * rel_val + (1. - c.relative_smoothing) * prev_smoothed
+        vel = (smoothed - prev_smoothed) / dt
+        self.rel_smoothed = smoothed
+        self.rel_prev_time = now
+        if not in_zone:
+            self.rel_trough = self.rel_peak = smoothed
+            return None, False
+        if self.rel_state == 'armed':
+            if smoothed < self.rel_trough:
+                self.rel_trough = smoothed
+            elif (smoothed - self.rel_trough >= c.relative_trigger_amp and
+                  vel >= c.relative_min_speed):
+                return vel, False
+        else:
+            if smoothed > self.rel_peak:
+                self.rel_peak = smoothed
+            elif self.rel_peak - smoothed >= c.relative_rearm_amp:
+                self.rel_state = 'armed'
+                self.rel_trough = smoothed
+                return None, True
+        return None, False
+
+    def _emit_strum(self, frame, now, key, direction, velocity, crossing_time=None):
+        self.event_id += 1
+        self.last_event_time = now
+        self.strum_reason = 'strum_triggered'
+        event = {'event_id': self.event_id, 'source_frame_id': frame, 'timestamp_monotonic_s': self.clock(),
+                 'source_timestamp_monotonic_s': now,
+                 'direction': direction, 'velocity': velocity,
+                 **self.selection(key), 'mode': self.performance.mode,
+                 'tonic': self.performance.tonic, 'duration_ms': 900,
+                 'performance_revision': self.performance.revision}
+        if crossing_time is not None:
+            event['crossing_timestamp_monotonic_s'] = crossing_time
+        return event
+
+    def _try_relative_event(self, frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point):
+        c = self.config
+        if rel_speed is not None:
+            key = self.current_chord if self.chord_valid else None
+            if key is None:
+                self.strum_reason = 'selection_not_ready'
+                return self._state(), []
+            if now - self.last_event_time < c.cooldown_s - 1e-9:
+                self.rel_state = 'down'
+                self.rel_peak = self.rel_smoothed
+                self.strum_reason = 'strum_cooldown'
+                return self._state('slow_crossing_or_cooldown', rel_speed), []
+            velocity = int(np.clip(round(c.min_velocity + (127 - c.min_velocity) *
+                                         (rel_speed - c.relative_min_speed) /
+                                         (c.relative_full_speed - c.relative_min_speed)), 1, 127))
+            self.rel_state = 'down'
+            self.rel_peak = self.rel_smoothed
+            # Interlock with axis detector so the tail of the same downstroke never fires a second note.
+            self.anchor = ('below', max(coordinate, c.below_v), now, board_point, image_point)
+            self.crossing = None
+            self.strum_state = 'below'
+            event = self._emit_strum(frame, now, key, 'down', velocity)
+            return self._state(speed=rel_speed), [event]
+        if rel_rearmed and self.strum_reason is None:
+            self.strum_reason = 'strum_upstroke_rearmed'
+        return self._state(), []
+
     def process(self, perception_packet):
         p, c = perception_packet, self.config
         self.strum_point_uv = self.strum_point_local = self.strum_reason = None
@@ -365,9 +518,19 @@ class InstrumentLogic:
                 self.frame_intervals.append(interval)
                 self.frame_interval_s = median(self.frame_intervals)
         self.last_frame, self.last_time = frame, now
-        if p.get('status') != 'running' or p.get('instrument', {}).get('status') not in ('valid', 'predicted'):
+        if p.get('status') != 'running':
             self._reset()
             return self._state('board_or_service_unavailable'), []
+        if p.get('instrument', {}).get('status') not in ('valid', 'predicted'):
+            suspended = self.suspended_latch
+            if (suspended is None and c.selection_latch and c.board_latch_hold_s > 0 and
+                    self.chord_valid and self.last_board_valid_time is not None):
+                suspended = (self.current_chord, self.selection_ready_at, self.last_board_valid_time)
+            if suspended is not None and now - suspended[2] > c.board_latch_hold_s + 1e-9:
+                suspended = None
+            self._reset(suspended_latch=suspended)
+            return self._state('board_or_service_unavailable'), []
+        self.last_board_valid_time = now
         hands = p.get('hands', [])
         roles = [h.get('handedness') for h in hands]
         ids = [h.get('track_id') for h in hands]
@@ -389,6 +552,14 @@ class InstrumentLogic:
         if (self.chord_reason == 'selection_temporarily_held' and
                 now - self.last_selection_time > selection_grace + 1e-9):
             self._reset(selection_memory=self.selection_memory)
+        if self.suspended_latch is not None:
+            key, ready_at, held_from = self.suspended_latch
+            self.suspended_latch = None
+            if c.selection_latch and now - held_from <= c.board_latch_hold_s + 1e-9 and key is not None:
+                self.current_chord = key
+                self.chord_valid = True
+                self.selection_ready_at = ready_at
+                self.selection_changes.append((ready_at if ready_at is not None else now, key))
         previous_selection = self.chord_valid
         previous_track = self.left_track
         self._chord(by_role.get('Left'), now)
@@ -442,9 +613,13 @@ class InstrumentLogic:
                         self.strum_reason = 'invalid_region_projection'
                         return self._state(), []
                     if np.linalg.norm(moved[0] - raw[0]) > c.max_board_shift_image_diag * math.hypot(*frame_size):
-                        self._reset_strum()
-                        self.strum_reason = 'strum_board_shift'
-                        return self._state(), []
+                        if c.strum_detection_mode == 'axis':
+                            self._reset_strum()
+                            self.strum_reason = 'strum_board_shift'
+                            return self._state(), []
+                        # Reset board-relative axis history, but keep wrist-relative thumb continuity.
+                        self._reset_axis_strum()
+                        previous_in_current_pose = None
         point = self._point(right, (c.strum_node,))
         if point is not None:
             self.strum_point_uv = point.tolist()
@@ -503,11 +678,16 @@ class InstrumentLogic:
             motion_point = board_point if expanded_path else point
             max_jump, max_speed = c.max_jump_uv, c.max_speed_uv_s
         self.previous = (motion_point, now, tid, board_point, (frame_size, p.get('mirrored')))
+        use_relative = c.strum_detection_mode in ('relative', 'hybrid') and not self.legacy_strum
         if previous is None:
             self._observe_strum_axis(coordinate, None)
             if side != 'crossing':
-                self.anchor = (side, coordinate, now, board_point)
+                self.anchor = (side, coordinate, now, board_point, image_point)
             self.strum_state = side if self.anchor else 'unarmed'
+            if use_relative:
+                rel_val = self._relative_thumb_value(right, p)
+                rel_speed, rel_rearmed = self._update_relative_strum(rel_val, now, tid, in_zone, max(max_segment_s, strum_gap))
+                return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
             return self._state(), []
         distance = float(np.linalg.norm(motion_point - previous[0]))
         dt = now - previous[1]
@@ -530,17 +710,28 @@ class InstrumentLogic:
                 self.strum_reason = 'strum_motion_outlier'
             self._reset_strum()
             return self._state('strum_track_changed_or_jump'), []
+        rel_speed, rel_rearmed = (self._update_relative_strum(
+            self._relative_thumb_value(right, p), now, tid, in_zone, max(max_segment_s, strum_gap))
+            if use_relative else (None, False))
         self._observe_strum_axis(coordinate, previous[1] + dt*fraction if fraction is not None else None)
         self.strum_state = side
+        if c.strum_detection_mode == 'relative' and not self.legacy_strum:
+            return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
         if side == 'crossing':
+            if use_relative:
+                return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
             return self._state(), []
         anchor = self.anchor
-        self.anchor = (side, coordinate, now, board_point)
+        self.anchor = (side, coordinate, now, board_point, image_point)
         if anchor is None or side == anchor[0]:
             self.crossing = None
+            if use_relative:
+                return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
             return self._state(), []
         crossing, self.crossing = self.crossing, None
         if require_crossing and crossing is None:
+            if use_relative and rel_speed is not None:
+                return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
             self.strum_reason = 'strum_missed_axis' if in_zone else 'outside_strum_zone'
             return self._state(), []
         key = self.current_chord if self.chord_valid else None
@@ -555,21 +746,21 @@ class InstrumentLogic:
         if c.downstroke_only and side == 'above':
             self.strum_reason = 'strum_upstroke_rearmed'
             return self._state(), []
+        # In hybrid mode, reject tiny image-space axis jitter on small strum boxes so jitter cannot burst.
+        if (use_relative and image_point is not None and len(anchor) > 4 and anchor[4] is not None and
+                float(np.linalg.norm(image_point - anchor[4])) < .025):
+            return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
         speed = abs(coordinate - anchor[1]) / (now - anchor[2])
         if speed < c.min_speed_uv_s or now - self.last_event_time < c.cooldown_s - 1e-9:
+            if speed < c.min_speed_uv_s and use_relative and rel_speed is not None:
+                return self._try_relative_event(frame, now, rel_speed, rel_rearmed, coordinate, board_point, image_point)
             self.strum_reason = 'strum_too_slow' if speed < c.min_speed_uv_s else 'strum_cooldown'
             return self._state('slow_crossing_or_cooldown', speed), []
         velocity = int(np.clip(round(c.min_velocity + (127-c.min_velocity) * (speed - c.min_speed_uv_s) /
                                      (c.full_velocity_speed - c.min_speed_uv_s)), 1, 127))
-        self.event_id += 1
-        self.last_event_time = now
-        self.strum_reason = 'strum_triggered'
-        event = {'event_id': self.event_id, 'source_frame_id': frame, 'timestamp_monotonic_s': self.clock(),
-                 'source_timestamp_monotonic_s': now,
-                 'direction': 'down' if side == 'below' else 'up', 'velocity': velocity,
-                 **self.selection(key), 'mode': self.performance.mode,
-                 'tonic': self.performance.tonic, 'duration_ms': 900,
-                 'performance_revision': self.performance.revision}
-        if crossing is not None:
-            event['crossing_timestamp_monotonic_s'] = crossing.time
+        if use_relative and self.rel_smoothed is not None:
+            self.rel_state = 'down'
+            self.rel_peak = self.rel_smoothed
+        event = self._emit_strum(frame, now, key, 'down' if side == 'below' else 'up', velocity,
+                                 crossing.time if crossing is not None else None)
         return self._state(speed=speed), [event]
