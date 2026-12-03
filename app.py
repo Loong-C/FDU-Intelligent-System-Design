@@ -10,19 +10,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from uuid import uuid4
 import cv2 as cv
-from hand_tracking import ROOT, HandTracker
-from pipeline import PerceptionPipeline, annotate_instrument
-from instrument_geometry import InstrumentLayout, legacy_packet
-from aruco_tracking import ArucoBoardTracker, TrackingConfig
-from board_definition import BoardDefinition
-from board_calibration import CalibrationSessions, calibrated_preset_path
-from instrument_preset import InstrumentPreset
-from instrument_logic import InstrumentLogic, InteractionConfig
-from audio_engine import AudioEngine, MockAudioBackend, SoundDeviceBackend
-from camera_sources import LatestFrameGrabber, cameras, open_camera
-from recording import Recorder
-from timing import monotonic_s
-from music import Performance
+from motionmuse.vision.hand_tracking import ROOT, HandTracker
+from motionmuse.pipeline import PerceptionPipeline, annotate_instrument
+from motionmuse.instrument.instrument_geometry import InstrumentLayout, legacy_packet
+from motionmuse.vision.aruco_tracking import ArucoBoardTracker, TrackingConfig
+from motionmuse.instrument.board_definition import BoardDefinition
+from motionmuse.instrument.board_calibration import CalibrationSessions, calibrated_preset_path
+from motionmuse.instrument.instrument_preset import InstrumentPreset
+from motionmuse.instrument.instrument_logic import InstrumentLogic, InteractionConfig
+from motionmuse.audio.audio_engine import AudioEngine, MockAudioBackend, SoundDeviceBackend
+from motionmuse.vision.camera_sources import LatestFrameGrabber, cameras, open_camera
+from motionmuse.recording import Recorder
+from motionmuse.timing import monotonic_s
+from motionmuse.audio.music import Performance
 
 LOG = logging.getLogger('motionmuse')
 
@@ -150,7 +150,7 @@ class Service:
             board_tracker = ArucoBoardTracker(board=board, learn_legacy=True, config=tracking)
             config = self.interaction_config(preset)
             if self.args.demo:
-                from synthetic_input import SyntheticHandTracker, board_image
+                from motionmuse.synthetic_input import SyntheticHandTracker, board_image
                 tracker = SyntheticHandTracker(mirror=not self.args.no_mirror, layout=layout)
                 frame = board_image()
                 self.backend_name = 'synthetic'

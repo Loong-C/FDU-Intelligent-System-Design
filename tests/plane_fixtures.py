@@ -1,8 +1,8 @@
 """Public, deterministic synthetic plane; no personal imagery or camera needed."""
 import cv2 as cv
 import numpy as np
-from board_definition import BoardDefinition
-from instrument_geometry import project
+from motionmuse.instrument.board_definition import BoardDefinition
+from motionmuse.instrument.instrument_geometry import project
 
 
 def six_marker_board():

@@ -1,6 +1,6 @@
 import cv2 as cv
 import numpy as np
-from hand_tracking import NAMES, EDGES
+from motionmuse.vision.hand_tracking import NAMES, EDGES
 
 
 def marker_image():
@@ -31,3 +31,10 @@ def packet(t, right=(.78, .3), left=(.1, .5), frame_id=None, board='valid'):
             'frame_width': 640, 'frame_height': 480, 'mirrored': False,
             'inference_ms': 0., 'hands': hands, 'landmark_names': NAMES, 'connections': EDGES,
             'instrument': {'status': board}}
+
+
+def check_synthetic_coverage(chords, directions):
+    expected_chords = {'C', 'Dm', 'Em', 'F', 'G', 'Am', 'Bdim'}
+    if set(chords) != expected_chords or set(directions) != {'up', 'down'}:
+        raise RuntimeError(f'Expected all seven C-major chords and both strum directions; '
+                           f'observed chords={sorted(chords)}, directions={sorted(directions)}')

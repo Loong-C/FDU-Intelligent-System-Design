@@ -35,7 +35,7 @@ def main():
         report['opencv'] = {'version': cv.__version__, 'aruco_detector': hasattr(getattr(cv, 'aruco', None), 'ArucoDetector'),
                             'cuda_devices': cv.cuda.getCudaEnabledDeviceCount(), 'build': cv.getBuildInformation()}
         if sys.version_info >= (3, 10):
-            from hand_tracking import HandTracker
+            from motionmuse.vision.hand_tracking import HandTracker
             tracker = HandTracker()
             _, packet = tracker.process(np.zeros((480, 640, 3), np.uint8))
             report['onnx_blank_inference'] = {'status': 'PASS', 'inference_ms': packet['inference_ms'], 'hands': len(packet['hands'])}

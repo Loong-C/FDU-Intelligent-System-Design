@@ -1,9 +1,17 @@
-# 真实乐器音源接入路线
+# 音源说明与真实乐器扩展路线
 
-当前使用原始加法合成测试音，不含第三方录音。音乐映射在 `music.py`，输出
+当前使用原始加法合成测试音（位于 `motionmuse/audio/audio_engine.py`），在启动时预生成全部 12 调 × 7 级和弦/单音的 float32 PCM 波形，采用正弦波及谐波、指数衰减与 8 ms 虚拟琴弦起音间隔，力度线性缩放振幅，不含第三方录音或网络下载依赖。
+
+命令行快速试听与设备检查：
+```powershell
+.\.venv\Scripts\python.exe -m motionmuse.audio.audio_engine --list-devices
+.\.venv\Scripts\python.exe -m motionmuse.audio.audio_engine
+```
+
+音乐映射在 `motionmuse/audio/music.py`，输出
 `mode/tonic/degree/notes_midi/duration_ms/direction/velocity`；视觉线程只提交事件。
 `SynthSoundBank.get_sound(event)` 是预加载 PCM 音源查找接口，`AudioEngine` 管理
-有界队列、去重、配置版本、复音与播放。后续音源应保持这些边界。
+有界队列、去重、配置版本、最多 8 声部复音与 PortAudio 回调播放。后续音源应保持这些边界。
 
 ## WAV 采样：建议的第一步
 

@@ -5,14 +5,14 @@ import unittest
 from unittest.mock import patch
 import cv2 as cv
 import numpy as np
-from aruco_tracking import ArucoBoardTracker
-from board_calibration import region_preset
-from instrument_geometry import InstrumentLayout
-from instrument_logic import InstrumentLogic, InteractionConfig
-from pipeline import PerceptionPipeline
-from recording import Recorder
-from replay import replay_recording, json_lines, analyze_packets
-from synthetic_input import SyntheticHandTracker, board_image
+from motionmuse.vision.aruco_tracking import ArucoBoardTracker
+from motionmuse.instrument.board_calibration import region_preset
+from motionmuse.instrument.instrument_geometry import InstrumentLayout
+from motionmuse.instrument.instrument_logic import InstrumentLogic, InteractionConfig
+from motionmuse.pipeline import PerceptionPipeline
+from motionmuse.recording import Recorder
+from motionmuse.replay import replay_recording, json_lines, analyze_packets
+from motionmuse.synthetic_input import SyntheticHandTracker, board_image
 from tests.helpers import packet
 
 
@@ -133,7 +133,7 @@ class RecordingReplayTests(unittest.TestCase):
             manifest = json.loads((recorder.folder/'manifest.json').read_text())
             self.assertTrue(manifest['complete'])
             output = Path(root)/'replay.jsonl'
-            with patch('audio_engine.SoundDeviceBackend.start', side_effect=AssertionError('Real sound forbidden')):
+            with patch('motionmuse.audio.audio_engine.SoundDeviceBackend.start', side_effect=AssertionError('Real sound forbidden')):
                 report = replay_recording(recorder.folder, output)
             replayed = list(json_lines(output))
             self.assertEqual([p['instrument']['status'] for p in replayed], expected)
@@ -190,7 +190,7 @@ class RecordingReplayTests(unittest.TestCase):
 
     def test_encoding_failure_and_queue_overflow_are_not_complete(self):
         with tempfile.TemporaryDirectory() as root:
-            with patch('recording.cv.imencode', return_value=(False, None)):
+            with patch('motionmuse.recording.cv.imencode', return_value=(False, None)):
                 recorder = Recorder(root, raw_frames=True)
                 recorder.submit(packet(1), board_image())
                 recorder.close()
@@ -198,7 +198,7 @@ class RecordingReplayTests(unittest.TestCase):
             self.assertFalse(manifest['complete'])
             self.assertIn('encoding', manifest['error'])
             self.assertEqual(list(json_lines(recorder.folder/'frames.jsonl'))[0]['status'], 'failed')
-            with patch('recording.threading.Thread.start'):
+            with patch('motionmuse.recording.threading.Thread.start'):
                 full = Recorder(root, capacity=1, raw_frames=True)
             self.assertTrue(full.submit(packet(1), board_image()))
             self.assertFalse(full.submit(packet(2), board_image()))

@@ -14,15 +14,14 @@ from http.server import ThreadingHTTPServer
 import cv2 as cv
 import numpy as np
 from app import Service, build_parser, handler_for
-from audio_engine import AudioEngine, MockAudioBackend
-from hand_tracking import ROOT, HandTracker
-from instrument_geometry import InstrumentLayout
-from instrument_logic import InstrumentLogic
-from pipeline import PerceptionPipeline, annotate_instrument
-from recording import Recorder, COLUMNS
-from synthetic_input import SyntheticHandTracker, board_image
-from tests.helpers import packet
-from tools.verify_runtime import check_synthetic_coverage
+from motionmuse.audio.audio_engine import AudioEngine, MockAudioBackend
+from motionmuse.vision.hand_tracking import ROOT, HandTracker
+from motionmuse.instrument.instrument_geometry import InstrumentLayout
+from motionmuse.instrument.instrument_logic import InstrumentLogic
+from motionmuse.pipeline import PerceptionPipeline, annotate_instrument
+from motionmuse.recording import Recorder, COLUMNS
+from motionmuse.synthetic_input import SyntheticHandTracker, board_image
+from tests.helpers import check_synthetic_coverage, packet
 
 
 class IntegrationTests(unittest.TestCase):
@@ -107,7 +106,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(len((recorder.folder/'events.jsonl').read_text().splitlines()), 1)
 
     def test_linux_camera_import_has_no_windows_dependency(self):
-        import camera_sources
+        from motionmuse.vision import camera_sources
         with patch.object(sys, 'platform', 'linux'), patch.dict(sys.modules, {'cv2_enumerate_cameras': None}):
             self.assertIsInstance(camera_sources.cameras(), list)
 
@@ -179,7 +178,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(rejected.exception.code, 503)
 
     def test_audio_failure_keeps_video_alive(self):
-        with patch('audio_engine.MockAudioBackend.start', side_effect=RuntimeError('No audio device')):
+        with patch('motionmuse.audio.audio_engine.MockAudioBackend.start', side_effect=RuntimeError('No audio device')):
             self.service.worker.start()
             deadline = time.monotonic()+5
             while self.service.latest()['status'] == 'starting' and time.monotonic() < deadline:

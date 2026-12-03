@@ -2,6 +2,7 @@
 .venv-jetson/
 __pycache__/
 outputs/
+record/
 /presentations/latex_dual_route/build/
 # Default local board/preset pairs saved by the calibration UI.
 /config/boards/custom_board.json

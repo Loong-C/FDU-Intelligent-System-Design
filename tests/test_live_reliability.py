@@ -8,16 +8,16 @@ import unittest
 from unittest.mock import Mock, patch
 import numpy as np
 
-from aruco_tracking import ArucoBoardTracker, TrackingConfig
-from board_calibration import region_preset
-from camera_sources import LatestFrameGrabber
-from hand_tracking import HandTracker
-from instrument_geometry import InstrumentLayout, project
-from instrument_logic import InstrumentLogic, InteractionConfig
-from pipeline import PerceptionPipeline
-from recording import Recorder
-from replay import json_lines, replay_recording
-from synthetic_input import SyntheticHandTracker, board_image
+from motionmuse.vision.aruco_tracking import ArucoBoardTracker, TrackingConfig
+from motionmuse.instrument.board_calibration import region_preset
+from motionmuse.vision.camera_sources import LatestFrameGrabber
+from motionmuse.vision.hand_tracking import HandTracker
+from motionmuse.instrument.instrument_geometry import InstrumentLayout, project
+from motionmuse.instrument.instrument_logic import InstrumentLogic, InteractionConfig
+from motionmuse.pipeline import PerceptionPipeline
+from motionmuse.recording import Recorder
+from motionmuse.replay import json_lines, replay_recording
+from motionmuse.synthetic_input import SyntheticHandTracker, board_image
 from tests.helpers import hand, packet
 from tests.plane_fixtures import DEFAULT_INVERSE, render_board, six_marker_board
 
@@ -47,7 +47,7 @@ def make_hand_with_thumb(role, wrist_px, thumb_px, tid=2, palm_dx=-70., width=64
 
 class RoleDisambiguationTests(unittest.TestCase):
     def setUp(self):
-        with patch('hand_tracking.MPPalmDet'), patch('hand_tracking.MPHandPose'):
+        with patch('motionmuse.vision.hand_tracking.MPPalmDet'), patch('motionmuse.vision.hand_tracking.MPHandPose'):
             self.tracker = HandTracker(continuity_s=.18, disambiguate_roles=True)
 
     def feed(self, t, hands):

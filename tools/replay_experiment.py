@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from board_definition import BoardDefinition
-from instrument_preset import InstrumentPreset
-from replay import replay_recording
+from motionmuse.instrument.board_definition import BoardDefinition
+from motionmuse.instrument.instrument_preset import InstrumentPreset
+from motionmuse.replay import replay_recording
 
 
 def main():
