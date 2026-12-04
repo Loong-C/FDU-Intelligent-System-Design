@@ -9,6 +9,7 @@ record/
 /config/presets/custom_board.json
 /config/boards/custom_board_[0-9]*.json
 /config/presets/custom_board_[0-9]*.json
+/config/boards/.default_board.json
 *.log
 vendor/opencv_zoo/
 .env

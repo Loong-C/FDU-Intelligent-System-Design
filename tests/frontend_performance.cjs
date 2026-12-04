@@ -84,6 +84,9 @@ test('live frames and controls update together after a performance change', asyn
   assert.equal(element('video').src, 'data:image/jpeg;base64,first-43');
   assert.equal(element('modeMelody').attributes.get('aria-pressed'), 'true');
   assert.equal(element('tonic').disabled, false);
+  assert.match(element('chordStrip').innerHTML, />Do<\/span>/);
+  assert.match(element('chordStrip').innerHTML, /title="C4"/);
+  assert.equal(element('modeBadge').textContent, '单音 · C 大调');
 });
 
 test('a pending change does not hide errors, stops, or expired frames', async () => {

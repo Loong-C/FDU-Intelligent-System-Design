@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -16,8 +17,8 @@ from motionmuse.instrument.board_definition import BoardDefinition
 from motionmuse.instrument.instrument_geometry import InstrumentLayout, project
 from tests.plane_fixtures import render_board, DEFAULT_INVERSE, six_marker_board
 from tests import test_integration
-from app import Service, build_parser
-from motionmuse.instrument.board_calibration import CalibrationSessions, calibrated_preset_path, region_preset
+from app import Service, build_parser, resolve_board_path
+from motionmuse.instrument.board_calibration import CalibrationSessions, calibrated_preset_path, default_board_path, region_preset
 from motionmuse.instrument.instrument_geometry import InstrumentLayout, overlay_polygons, project
 from motionmuse.instrument.instrument_logic import InstrumentLogic
 from motionmuse.instrument.instrument_preset import InstrumentPreset, frame_transform
@@ -229,11 +230,18 @@ class RegionCalibrationTests(unittest.TestCase):
             with patch.object(sessions, '_publish', side_effect=fail_board), self.assertRaises(OSError):
                 sessions.save(capture['session_id'], preview['preview_token'])
             self.assertFalse(list(Path(root).rglob('*.json')))
+            with patch.object(sessions, '_remember_default', side_effect=OSError('disk failure')), self.assertRaises(OSError):
+                sessions.save(capture['session_id'], preview['preview_token'])
+            self.assertFalse(list(Path(root).rglob('*.json')))
 
     def test_restart_loads_companion_and_explicit_preset_overrides_it(self):
         with tempfile.TemporaryDirectory() as root:
             sessions, capture, preview, _ = self.preview(root)
             _, path = sessions.save(capture['session_id'], preview['preview_token'])
+            self.assertEqual(default_board_path(sessions.directory), path)
+            self.assertEqual(resolve_board_path(SimpleNamespace(board=None, demo=False), sessions.directory), path)
+            self.assertIsNone(resolve_board_path(SimpleNamespace(board=None, demo=True), sessions.directory))
+            self.assertEqual(resolve_board_path(SimpleNamespace(board='other.json', demo=False), sessions.directory), 'other.json')
             for explicit in (False, True):
                 args = ['--demo', '--audio', 'mock', '--duration', '.04', '--board', str(path)]
                 if explicit:

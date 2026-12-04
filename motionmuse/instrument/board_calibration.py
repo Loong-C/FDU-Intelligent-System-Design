@@ -12,7 +12,7 @@ import time
 import cv2 as cv
 import numpy as np
 from motionmuse.vision.aruco_tracking import ArucoBoardTracker
-from motionmuse.instrument.board_definition import BoardDefinition, polygon, safe_name
+from motionmuse.instrument.board_definition import BoardDefinition, polygon, read_json, safe_name
 from motionmuse.instrument.instrument_geometry import InstrumentLayout, project, raw_to_display_xy
 from motionmuse.instrument.instrument_preset import InstrumentPreset, frame_transform
 from motionmuse.audio.music import Performance
@@ -22,6 +22,19 @@ def calibrated_preset_path(board, board_path):
     """Only a safe companion name, never a client-supplied filesystem path."""
     name = board.metadata.get('calibration_preset')
     return None if name is None else Path(board_path).parent.parent/'presets'/(safe_name(name)+'.json')
+
+
+def default_board_path(directory):
+    """Resolve the last saved calibration without accepting an arbitrary path."""
+    directory = Path(directory)
+    pointer = directory/'.default_board.json'
+    if not pointer.exists():
+        return None
+    board_id = safe_name(read_json(pointer)['board_id'])
+    target = directory/(board_id+'.json')
+    if not target.is_file():
+        raise FileNotFoundError(f'Default board is missing: {target}')
+    return target
 
 
 def region_preset(name, chord, strum):
@@ -194,23 +207,45 @@ class CalibrationSessions:
             target = self.directory/(safe_name(board.board_id)+'.json')
             preset = preview['preset']
             preset_path = calibrated_preset_path(board, target) if preset is not None else None
-            published_preset = False
+            published_preset = published_board = False
             try:
                 if preset_path is not None:
                     self._publish(preset_path, preset.to_dict())
                     published_preset = True
                 # Publish the board last so it never references a missing preset.
                 self._publish(target, board.to_dict())
+                published_board = True
+                self._remember_default(board.board_id)
             except FileExistsError as exc:
+                if published_board:
+                    target.unlink()
                 if published_preset:
                     preset_path.unlink()
                 raise ValueError('Board or preset name already exists; choose a new name') from exc
             except OSError:
+                if published_board:
+                    target.unlink()
                 if published_preset:
                     preset_path.unlink()
                 raise
             self.session = None
             return board, target
+
+    def _remember_default(self, board_id):
+        pointer = self.directory/'.default_board.json'
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.directory,
+                                             suffix='.tmp', delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump({'board_id': safe_name(board_id)}, stream, ensure_ascii=False)
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, pointer)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _publish(target, value):

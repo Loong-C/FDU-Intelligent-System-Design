@@ -5,6 +5,17 @@ let recordingPreferenceSet = false;
 let performanceBusy = false, expectedPerformance = null;
 let diagnosticInstance = null, diagnosticKey = null, diagnosticShownAt = 0;
 const prettyNote = value => String(value).replace(/#/g, '♯').replace(/b/g, '♭');
+const solfege = ['Do', 'Re', 'Mi', 'Fa', 'Sol', 'La', 'Si'];
+
+function renderFrets(config, interaction = {}) {
+  const voices = config?.voices || ['C', 'Dm', 'Em', 'F', 'G', 'Am', 'Bdim'].map((label, i) => ({degree:i+1, label}));
+  const markup = voices.map(v => {
+    const label = config?.mode === 'melody' ? solfege[v.degree-1] : prettyNote(v.label);
+    const active = interaction.selection_valid && v.degree === interaction.selected_degree;
+    return '<div class="chord-chip '+(active ? 'active' : '')+'" title="'+escapeText(prettyNote(v.label))+'"'+(active ? ' aria-current="true"' : '')+'><small>'+v.degree+'</small><span>'+escapeText(label)+'</span></div>';
+  }).join('');
+  if ($('chordStrip').innerHTML !== markup) $('chordStrip').innerHTML = markup;
+}
 
 function awaitingPerformance(packet) {
   return expectedPerformance !== null && packet.service_instance_id === expectedPerformance.service_instance_id &&
@@ -26,6 +37,7 @@ function renderPerformance(packet) {
   }
   $('tonic').disabled = disabled;
   $('performanceHint').textContent = prettyNote(config.tonic)+' 大调 · '+(config.mode === 'chord' ? '七级三和弦' : '七个单音')+' · 左手选音，右手扫弦';
+  $('modeBadge').textContent = (config.mode === 'chord' ? '和弦' : '单音')+' · '+prettyNote(config.tonic)+' 大调';
 }
 
 async function changePerformance(mode, tonic) {
@@ -50,6 +62,7 @@ function clearLive(message) {
   $('video').removeAttribute('src');
   $('waiting').hidden = false;
   $('waitMessage').textContent = message;
+  $('liveHint').textContent = message;
   $('chord').textContent = '—';
   $('chordState').textContent = '当前数据不可用';
   $('hands').textContent = '无新鲜手部数据';
@@ -69,7 +82,10 @@ function clearLive(message) {
   $('record').disabled = true;
   for (const id of ['modeChord','modeMelody','tonic']) $(id).disabled = true;
   for (const id of ['latency', 'arucoMs', 'totalMs']) $(id).textContent = '—';
-  $('chordStrip').querySelectorAll('.active').forEach(node => node.classList.remove('active'));
+  $('chordStrip').querySelectorAll('.active').forEach(node => {
+    node.classList.remove('active');
+    node.removeAttribute('aria-current');
+  });
 }
 
 function drawWorld(data) {
@@ -245,8 +261,8 @@ function render(data) {
   $('event').textContent = event ? (event.direction === 'down' ? '↓ 下扫' : '↑ 上扫')+' · '+prettyNote(event.label || event.chord) : '—';
   $('eventDetail').textContent = event ? '#'+event.event_id+' · velocity '+event.velocity+' · frame '+event.source_frame_id : '等待新事件';
   $('events').innerHTML = recent.length ? recent.slice(-6).reverse().map(e=>'<li><span>#'+e.event_id+' '+(e.direction === 'down' ? '↓' : '↑')+' '+escapeText(prettyNote(e.label || e.chord))+' · '+(e.mode === 'melody' ? '单音' : '和弦')+'</span><span>VEL '+e.velocity+' / F'+e.source_frame_id+'</span></li>').join('') : '<li>尚无扫弦事件</li>';
-  const voices = data.performance?.voices || [];
-  $('chordStrip').innerHTML = voices.map(v=>'<div class="chord-chip '+(interaction.selection_valid && v.degree === interaction.selected_degree ? 'active' : '')+'">'+escapeText(prettyNote(v.label))+'<small>'+v.degree+' 级</small></div>').join('');
+  renderFrets(data.performance, interaction);
+  $('liveHint').textContent = data.calibrating ? '标定中 · 暂停演奏' : chordMessage(data);
   $('hands').textContent = data.hands.map(h=>(h.handedness === 'Left' ? '左手 / 选音' : '右手 / 扫弦')+' #'+h.track_id+' · '+fmt(h.confidence*100, 0)+'%'+(h.tracking_method === 'optical_flow' ? ' · 短时视觉跟踪' : '')).join('　') || '等待双手进入画面';
   $('error').textContent = [data.error, audio.error, data.recording_error, data.layout_error].filter(Boolean).join(' · ');
   renderRecording(data);
@@ -317,4 +333,5 @@ $('stop').onclick = async () => {
     $('audioState').textContent = '已停止';
   } catch (e) {$('error').textContent = e.message;}
 };
+renderFrets();
 update();
