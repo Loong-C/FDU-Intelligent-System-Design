@@ -15,7 +15,7 @@ from motionmuse.pipeline import PerceptionPipeline, annotate_instrument
 from motionmuse.instrument.instrument_geometry import InstrumentLayout, legacy_packet
 from motionmuse.vision.aruco_tracking import ArucoBoardTracker, TrackingConfig
 from motionmuse.instrument.board_definition import BoardDefinition
-from motionmuse.instrument.board_calibration import CalibrationSessions, calibrated_preset_path
+from motionmuse.instrument.board_calibration import CalibrationSessions, calibrated_preset_path, default_board_path
 from motionmuse.instrument.instrument_preset import InstrumentPreset
 from motionmuse.instrument.instrument_logic import InstrumentLogic, InteractionConfig
 from motionmuse.audio.audio_engine import AudioEngine, MockAudioBackend, SoundDeviceBackend
@@ -25,6 +25,10 @@ from motionmuse.timing import monotonic_s
 from motionmuse.audio.music import Performance
 
 LOG = logging.getLogger('motionmuse')
+
+
+def resolve_board_path(args, directory):
+    return args.board or (None if args.demo else default_board_path(directory))
 
 
 class Service:
@@ -124,8 +128,9 @@ class Service:
         cap = None
         try:
             cv.setNumThreads(4)
-            board = BoardDefinition.load(self.args.board) if self.args.board else None
-            companion = calibrated_preset_path(board, self.args.board) if board else None
+            board_path = resolve_board_path(self.args, self.calibration.directory)
+            board = BoardDefinition.load(board_path) if board_path else None
+            companion = calibrated_preset_path(board, board_path) if board else None
             preset_path = self.args.preset or companion
             preset = InstrumentPreset.load(preset_path) if preset_path else InstrumentPreset.default()
             try:
@@ -341,10 +346,10 @@ def handler_for(service):
         def do_GET(self):
             path = urlparse(self.path).path
             try:
-                if path in ('/', '/app.js', '/style.css', '/calibration.js'):
-                    filename = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/calibration.js': 'calibration.js'}[path]
+                if path in ('/', '/app.js', '/style.css', '/calibration.js', '/interface.js'):
+                    filename = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/calibration.js': 'calibration.js', '/interface.js': 'interface.js'}[path]
                     content_type = {'/': 'text/html; charset=utf-8', '/app.js': 'text/javascript; charset=utf-8',
-                                    '/style.css': 'text/css; charset=utf-8', '/calibration.js': 'text/javascript; charset=utf-8'}[path]
+                                    '/style.css': 'text/css; charset=utf-8', '/calibration.js': 'text/javascript; charset=utf-8', '/interface.js': 'text/javascript; charset=utf-8'}[path]
                     self.send(200, (ROOT/'web'/filename).read_bytes(), content_type)
                 elif path in ('/api/landmarks', '/api/state'):
                     self.send(200, json.dumps(service.latest(), allow_nan=False).encode(), 'application/json')

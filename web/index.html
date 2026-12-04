@@ -3,25 +3,38 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MotionMuse 幻奏 · FDU 演奏台</title>
-<link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/calibration.js" defer></script>
+<link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/calibration.js" defer></script><script src="/interface.js" defer></script>
 </head>
-<body><main>
-<header class="topbar"><div><div class="eyebrow">FDU × MOTIONMUSE / VISION INSTRUMENT</div><h1>幻奏<span>让动作成为音乐。</span></h1></div><div class="top-status"><span id="status">正在连接本地服务</span><small id="cameraName">等待摄像头</small></div></header>
-<div id="simulation" class="simulation" hidden>模拟演示 · 手部轨迹由程序生成，Marker 为合成图像；不是摄像头实测。</div>
-<section class="layout">
-<div class="performance">
-<div class="section-label"><span>01 / 实时演奏</span><span id="frameInfo">等待画面</span></div>
-<div class="stage"><img id="video" alt="同帧手部骨架、Marker 和乐器区域叠加画面"><div id="waiting" class="waiting"><span class="eyebrow">MOTIONMUSE</span><h2>等待画面</h2><p id="waitMessage">启动本地服务后，将贴有标记的刚性平板放入画面。</p></div></div>
-<div class="metrics"><div><small>处理速度</small><strong id="fps">—</strong><span>FPS</span></div><div><small>手部推理</small><strong id="latency">—</strong><span>ms</span></div><div><small>板面定位</small><strong id="arucoMs">—</strong><span>ms</span></div><div><small>视觉合计</small><strong id="totalMs">—</strong><span>ms</span></div></div>
-<div class="chord-strip" id="chordStrip" aria-label="选音识别状态"></div><p class="hint">左手四指自然握持琴颈，将四指中心的 SELECT 圆圈移入 1～7 级区域停留约 100 ms 选音；用右手大拇指尖的 STRUM 圆圈拨过中线。板面显示“预测维持”时仍可演奏。</p>
-</div>
-<aside class="console">
-<div class="section-label"><span>02 / 演奏控制台</span><span class="live-dot"></span></div>
-<div class="performance-controls" aria-label="演奏设置">
-<div class="mode-buttons" role="group" aria-label="演奏模式"><button id="modeChord" disabled aria-pressed="true">和弦</button><button id="modeMelody" disabled class="secondary" aria-pressed="false">旋律</button></div>
+<body>
+<svg class="music-background" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><g id="staffLines"></g></svg>
+<main class="instrument-shell">
+<section class="performance" aria-label="实时演奏">
+<header class="stage-header"><h1>实时演奏</h1><div class="stage-actions"><span id="frameInfo">等待画面</span><button id="deviceToggle" class="quiet-button" aria-haspopup="dialog" aria-controls="deviceDialog">设备与标定</button></div></header>
+<div class="stage"><img id="video" alt="实时摄像头与演奏区域"><div id="waiting" class="waiting"><span class="eyebrow">MOTIONMUSE / 幻奏</span><h2>等待画面</h2><p id="waitMessage">将贴有标记的板面放入画面。</p></div></div>
+<div class="stage-feedback"><span id="liveHint">左手四指中心选音，右手拨弦</span><span id="modeBadge">和弦 · C 大调</span></div>
+<div id="simulation" class="simulation" hidden>模拟画面 · 非摄像头实测</div><div id="error" role="status" class="error"></div>
+</section>
+<section class="fret-panel" aria-label="七级选音状态">
+<div class="chord-strip" id="chordStrip" aria-label="选音识别状态"></div>
+<div class="mode-anchor"><button id="modeToggle" class="mode-toggle" aria-label="切换和弦或单音模式" aria-expanded="false" aria-controls="modePopover" title="演奏模式">♮</button>
+<div id="modePopover" class="mode-popover" hidden><h2>演奏模式</h2><div class="performance-controls" aria-label="演奏设置">
+<div class="mode-buttons" role="group" aria-label="演奏模式"><button id="modeChord" disabled aria-pressed="true">和弦 · C Dm</button><button id="modeMelody" disabled class="secondary" aria-pressed="false">单音 · Do Re</button></div>
 <label>大调主音 <select id="tonic" aria-label="大调主音" disabled></select></label><p id="performanceHint" class="hint">正在读取演奏设置…</p><p id="performanceError" class="error" role="status"></p>
 </div>
-<div class="chord-readout"><small>当前选择</small><div id="chord">—</div><span id="chordState">等待左手选择</span></div>
+<p class="hint">合成音源 · 单音采用首调唱名<br>左手四指中心选音，右手向下拨弦发声</p></div></div>
+</section>
+<aside class="score-panel" aria-label="乐谱显示窗口">
+<div class="score-toolbar"><span id="scoreName">乐谱</span><button id="scoreImport" class="quiet-button">导入乐谱</button><input id="scoreFile" type="file" accept="image/png,image/jpeg,image/webp" hidden></div>
+<div id="scoreViewport" class="score-viewport" tabindex="0" aria-label="乐谱图片，可滚动查看"><img id="scoreImage" alt="导入的乐谱" hidden></div>
+<div id="scoreControls" class="score-controls" hidden><button id="scoreZoomOut" class="quiet-button" aria-label="缩小乐谱">−</button><span id="scoreZoom" aria-live="polite">100%</span><button id="scoreZoomIn" class="quiet-button" aria-label="放大乐谱">＋</button><button id="scoreFit" class="quiet-button">适应</button><button id="scoreClear" class="quiet-button">移除</button></div>
+<p id="scoreMessage" class="score-message" role="status">PNG / JPG / WebP · 本地显示</p>
+</aside>
+</main>
+<dialog id="deviceDialog" aria-labelledby="deviceTitle"><div class="dialog-heading"><h2 id="deviceTitle">设备与标定</h2><button id="deviceClose" class="quiet-button">关闭</button></div>
+<div class="top-status"><span id="status">正在连接本地服务</span><small id="cameraName">等待摄像头</small></div>
+<div class="metrics"><div><small>处理速度</small><strong id="fps">—</strong><span>FPS</span></div><div><small>手部推理</small><strong id="latency">—</strong><span>ms</span></div><div><small>板面定位</small><strong id="arucoMs">—</strong><span>ms</span></div><div><small>视觉合计</small><strong id="totalMs">—</strong><span>ms</span></div></div>
+
+<div class="console"><div class="chord-readout"><small>当前选择</small><div id="chord">—</div><span id="chordState">等待左手选择</span></div>
 <div class="readout"><span>乐器定位</span><strong id="boardState">LOST</strong><small id="markerState">0 / 4 MARKERS</small></div>
 <div class="readout"><span>音频输出</span><strong id="audioState">初始化中</strong><small id="audioDetail">等待本地音频后端</small></div>
 <div class="readout"><span>最近扫弦</span><strong id="event">—</strong><small id="eventDetail">等待新事件</small></div>
@@ -33,13 +46,9 @@
 <button id="calibrate" class="secondary">划定演奏区域</button>
 <p id="calibrationSaved" class="hint" role="status" hidden></p>
 <p id="qualityReason" class="hint"></p>
-<p id="recording" class="hint">录制节点、板面和事件；不保存视频。</p><div id="error" role="status" class="error"></div>
-</aside>
-</section>
-<section class="lower">
-<div class="guide"><div class="section-label">03 / 持板准备</div><div class="guide-content"><div class="marker-layout" aria-label="旧版免标定布局，上排 0 1，下排 2 3"><b>0</b><b>1</b><span>旧版免标定布局</span><b>2</b><b>3</b></div><div><h2>自由贴标，分别划定两个区域。</h2><p>DICT_4X4_50 · 不同 ID 分散贴在同一刚性平面，保留白边，可自由旋转。点击“划定演奏区域”，分别框选选音区和拨弦区；保存后随板面一起移动。</p><p>绿色区域选择级数，琥珀色区域扫弦。UV 表示二维投影，不代表手指接触板面。</p></div></div></div>
-<div class="events"><div class="section-label">04 / 事件记录 <span>仅展示，不重播</span></div><ol id="events"><li>尚无扫弦事件</li></ol></div>
-</section>
+<p id="recording" class="hint">录制节点、板面和事件；不保存视频。</p>
+</div>
+<details><summary>事件记录 · 仅展示，不重播</summary><ol id="events"><li>尚无扫弦事件</li></ol></details>
 <details id="debug"><summary>调试面板 <span>21 点坐标 · 局部三维投影 · 原始 API</span></summary><div class="debug-body">
 <pre id="poseQuality" aria-label="定位质量"></pre>
 <details><summary>拨弦诊断记录与采样计数</summary><pre id="diagnosticData"></pre></details>
@@ -48,8 +57,8 @@
 <p class="hint">模型局部三维估计；不是摄像机或板面全局坐标。灰色板面表示短时保持，禁止发声。</p>
 <div class="table-scroll"><table><thead><tr><th>节点</th><th>名称</th><th>X / px</th><th>Y / px</th><th>Z / 相对值</th><th>X / 归一化</th><th>Y / 归一化</th><th>U / 板面</th><th>V / 板面</th></tr></thead><tbody id="nodes"></tbody></table></div>
 </div></details>
-<footer><span>本地视觉 · 本地音频 · 无需云端推理</span><span>FDU / MOTIONMUSE</span></footer>
-</main>
+
+</dialog>
 <dialog id="calibrationDialog" aria-labelledby="calibrationTitle">
 <h2 id="calibrationTitle">划定选音区与拨弦区</h2>
 <p>先捕获画面，再在同一块板面上分别划定两个区域。选音区分成 1 / 2 / 3 / 4 / 5 / 6 / 7 七格；拨弦区中线用于上下扫弦。</p>

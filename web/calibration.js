@@ -129,7 +129,7 @@ if (typeof document !== 'undefined') {
     boardNameEdited = false;
     clear(); dialog.close();
     el('calibrationSaved').hidden = false;
-    el('calibrationSaved').textContent = `已保存并启用板面 ${data.saved} 与区域 ${data.preset_saved}。重启时使用 --board ${data.saved} 即可恢复。`;
+    el('calibrationSaved').textContent = `已保存并设为默认板面 ${data.saved}，区域配置 ${data.preset_saved}。下次启动会自动恢复。`;
   });
   function clear() {session = null; regions = {chord:[], strum:[]}; history = []; active = 'chord'; frozenImage = previewImage = previewToken = null;}
   async function cancel() {
