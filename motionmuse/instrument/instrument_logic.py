@@ -51,6 +51,7 @@ class InteractionConfig:
     relative_min_speed: float = 1.0
     relative_full_speed: float = 6.0
     relative_smoothing: float = .65
+    selection_smoothing: float = 1.0
 
     def __post_init__(self):
         values = [v for v in vars(self).values() if isinstance(v, (float, int))]
@@ -87,7 +88,14 @@ class InteractionConfig:
                                   self.relative_min_speed, self.relative_full_speed, self.relative_smoothing)) or
                 self.relative_full_speed <= self.relative_min_speed or self.relative_smoothing > 1.):
             raise ValueError('Invalid relative strum detection settings')
-        if not self.chord_nodes or any(i not in range(21) for i in self.chord_nodes) or self.strum_node not in range(21):
+        if (type(self.selection_smoothing) not in (int, float) or
+                not math.isfinite(self.selection_smoothing) or not 0 < self.selection_smoothing <= 1.):
+            raise ValueError('Invalid selection_smoothing')
+        if not isinstance(self.chord_nodes, (tuple, list)):
+            raise ValueError('Landmark indices must be in 0..20')
+        object.__setattr__(self, 'chord_nodes', tuple(self.chord_nodes))
+        if (not self.chord_nodes or any(type(i) is not int or i not in range(21) for i in self.chord_nodes) or
+                type(self.strum_node) is not int or self.strum_node not in range(21)):
             raise ValueError('Landmark indices must be in 0..20')
         if (type(self.strum_path_enabled) is not bool or not 0 <= self.strum_tracking_margin <= .5 or
                 (self.selection_margin_fraction is not None and
@@ -149,6 +157,7 @@ class InstrumentLogic:
         self.chord_valid = False
         self.last_selection_time = self.selection_ready_at = None
         self.chord_point_uv = self.chord_reason = None
+        self.smoothed_chord_uv = None
         self.chord_dwell_progress = 0.
         self.strum_point_uv = self.strum_point_local = self.strum_reason = None
         self.strum_in_region = False
@@ -217,15 +226,24 @@ class InstrumentLogic:
             confidence = float(hand['confidence'])
             handedness = float(hand.get('handedness_score', 1.))
             uv = np.asarray(hand['landmarks_instrument_uv'], dtype=np.float64)
+            selected_nodes = list(nodes)
             if 'landmark_xy_valid' in hand:
                 valid = np.asarray(hand['landmark_xy_valid'])
-                if valid.shape != (21,) or valid.dtype != np.bool_ or not valid[list(nodes)].all():
+                if valid.shape != (21,) or valid.dtype != np.bool_:
                     return None
+                if len(selected_nodes) == 1:
+                    if not valid[selected_nodes[0]]:
+                        return None
+                else:
+                    selected_nodes = [n for n in selected_nodes if valid[n]]
+                    min_valid = len(nodes) if len(nodes) <= 2 else (len(nodes) + 2) // 2
+                    if len(selected_nodes) < min_valid:
+                        return None
             if (not math.isfinite(confidence) or confidence < self.config.confidence_min or
                     not math.isfinite(handedness) or handedness < self.config.handedness_min or
                     uv.shape != (21, 2) or not np.isfinite(uv).all()):
                 return None
-            return uv[list(nodes)].mean(axis=0)
+            return uv[selected_nodes].mean(axis=0)
         except (KeyError, ValueError, TypeError):
             return None
 
@@ -243,9 +261,10 @@ class InstrumentLogic:
 
     def _chord(self, hand, now):
         point = self._point(hand, self.config.chord_nodes)
-        self.chord_point_uv = point.tolist() if point is not None else None
         self.chord_dwell_progress = 0.
         if point is None:
+            self.smoothed_chord_uv = None
+            self.chord_point_uv = None
             if self.config.selection_latch and self.chord_valid:
                 # The performer keeps the confirmed note until a usable left-hand observation changes it.
                 self.candidate = self.candidate_since = None
@@ -266,10 +285,16 @@ class InstrumentLogic:
         memory, self.selection_memory = self.selection_memory, None
         track = hand.get('track_id')
         if track is None or track != self.left_track:
+            self.smoothed_chord_uv = None
             if not self.config.selection_latch:
                 self.chord_valid = False
             self.candidate = self.candidate_since = None
         self.left_track = track
+        alpha = self.config.selection_smoothing
+        if alpha < 1. and self.smoothed_chord_uv is not None:
+            point = alpha * point + (1. - alpha) * self.smoothed_chord_uv
+        self.smoothed_chord_uv = point
+        self.chord_point_uv = point.tolist()
         raw_chord = self.layout.chord_at(point)
         margin = lambda key: self.layout.selection_margin(key, self.config.chord_margin, self.config.selection_margin_fraction)
         # A fresh hand may stay in the previous cell's margin; stale cached chords may not.

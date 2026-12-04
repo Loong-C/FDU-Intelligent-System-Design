@@ -231,6 +231,8 @@ class Service:
     def interaction_config(self, preset):
         data = dict(preset.interaction)
         if not self.args.demo:
+            data.setdefault('chord_nodes', (7, 11, 15, 19))
+            data.setdefault('selection_smoothing', .60)
             data.setdefault('selection_grace_s', .18)
             data.setdefault('selection_reacquire_s', .5)
             data.setdefault('selection_latch', True)

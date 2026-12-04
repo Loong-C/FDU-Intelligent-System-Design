@@ -82,6 +82,65 @@ class RoleDisambiguationTests(unittest.TestCase):
         result = self.feed(1.0, [first, second])
         self.assertTrue(all(h.get('tracking_identity_conflict') for h in result))
 
+    def _vertical_left_grip(self, role, center_x, inverted=False, width=640, height=360, half_span=24.):
+        """Four vertical fingers gripping a guitar neck; normal mirror=True has index(5..8) on left."""
+        lm = np.zeros((21, 3), dtype=float)
+        lm[0, :2] = [center_x, 260.]
+        xs = np.linspace(center_x - half_span, center_x + half_span, 4)
+        if inverted:
+            xs = xs[::-1]
+        for finger, x in enumerate(xs):
+            base = 5 + finger * 4
+            for j, y in enumerate((220., 195., 175., 155.)):
+                lm[base + j, :2] = [x, y]
+        lm[1:5, :2] = [[center_x + (half_span + 6 if inverted else -half_span - 6), 210.]] * 4
+        item = hand(role, (.3, .5), 1)
+        item['landmarks_px'] = lm.tolist()
+        item['landmarks_normalized'] = (lm / [width, height, width]).tolist()
+        item['landmarks_world_m'] = (lm * 0.001).tolist()
+        return item
+
+    def test_disambiguated_back_of_left_hand_unflips_inverted_finger_chains(self):
+        right_real = make_hand_with_thumb('Right', (560., 230.), (470., 160.), tid=2, palm_dx=-70., width=640, height=360)
+        # Frame 1: normal left hand (index x=176, pinky x=224).
+        normal_left = self._vertical_left_grip('Left', 200., inverted=False)
+        res1 = self.feed(1.0, [normal_left, right_real])
+        left1 = next(h for h in res1 if h['handedness'] == 'Left')
+        self.assertFalse(left1.get('landmarks_unflipped', False))
+        self.assertAlmostEqual(left1['landmarks_px'][8][0], 176., places=3)
+        self.assertAlmostEqual(left1['landmarks_px'][20][0], 224., places=3)
+        tid = left1['track_id']
+
+        # Frame 2: model misclassifies back-of-left-hand as Right with mirrored 4-finger chains (index x=224, pinky x=176).
+        flipped_left = self._vertical_left_grip('Right', 200., inverted=True)
+        res2 = self.feed(1.04, [flipped_left, right_real])
+        left2 = next(h for h in res2 if h['handedness'] == 'Left')
+        self.assertTrue(left2.get('handedness_disambiguated'))
+        self.assertTrue(left2.get('landmarks_unflipped'))
+        self.assertEqual(left2['track_id'], tid)
+        self.assertAlmostEqual(left2['landmarks_px'][8][0], 176., places=3)
+        self.assertAlmostEqual(left2['landmarks_px'][20][0], 224., places=3)
+        self.assertAlmostEqual(left2['landmarks_world_m'][7][0], 0.176, places=5)
+        self.assertAlmostEqual(left2['landmarks_world_m'][19][0], 0.224, places=5)
+
+        # Frame 3: lone wide flipped left hand (no right hand visible) still disambiguates and un-flips cleanly.
+        lone_wide = self._vertical_left_grip('Right', 202., inverted=True, half_span=34.)
+        res3 = self.feed(1.08, [lone_wide])
+        left3 = next(h for h in res3 if h['handedness'] == 'Left')
+        self.assertTrue(left3.get('handedness_disambiguated'))
+        self.assertTrue(left3.get('landmarks_unflipped'))
+        self.assertEqual(left3['track_id'], tid)
+        self.assertLess(left3['landmarks_px'][8][0], left3['landmarks_px'][20][0])
+
+    def test_normal_palm_facing_left_hand_is_never_unflipped(self):
+        # Genuine palm-facing Left hand in mirror=True naturally has index(5..8) to the right of pinky(17..20).
+        palm_left = self._vertical_left_grip('Left', 200., inverted=True)
+        res = self.feed(1.0, [palm_left])
+        left = next(h for h in res if h['handedness'] == 'Left')
+        self.assertFalse(left.get('landmarks_unflipped', False))
+        self.assertAlmostEqual(left['landmarks_px'][8][0], 224., places=3)
+        self.assertAlmostEqual(left['landmarks_px'][20][0], 176., places=3)
+
 
 class LiveArucoResilienceTests(unittest.TestCase):
     def test_four_marker_board_tolerates_one_glary_marker_and_sustains_marker_prediction(self):
@@ -261,10 +320,77 @@ class HybridStrumAndLatchTests(unittest.TestCase):
         state, _ = self.frame(1.35, 180., board='valid', left_xy=None)
         self.assertFalse(state['selection_valid'])
 
+    def test_four_finger_dip_selection_is_invariant_to_finger_flip_and_handles_partial_flow(self):
+        self.make_logic(chord_nodes=(7, 11, 15, 19), selection_smoothing=1.0, selection_latch=False)
+
+        def make_pkt(t, xs, valid_mask=None):
+            self.now = t
+            p = packet(t, left=None, right=None)
+            p['mirrored'] = False
+            p['instrument'].update(homography_camera_to_instrument=self.H.tolist(),
+                                   homography_instrument_to_camera=self.inv_H.tolist())
+            lh = make_hand_with_thumb('Left', (160., 300.), (130., 250.), tid=1, palm_dx=20., width=640, height=480, homography=self.H)
+            for node, x in zip((7, 11, 15, 19), xs):
+                lh['landmarks_px'][node][:2] = [x, 240.]
+                lh['landmarks_instrument_uv'][node] = project([[x, 240.]], self.H)[0].tolist()
+            if valid_mask is not None:
+                lh['landmark_xy_valid'] = valid_mask
+            p['hands'] = [lh]
+            return p
+
+        # Normal order vs completely reversed finger order yields the exact same UV selection point.
+        s1, _ = self.logic.process(make_pkt(0.00, (120., 140., 160., 180.)))
+        s2, _ = self.logic.process(make_pkt(0.11, (180., 160., 140., 120.)))
+        self.assertTrue(s2['selection_valid'])
+        self.assertAlmostEqual(s1['chord_point_uv'][0], s2['chord_point_uv'][0], places=6)
+        self.assertAlmostEqual(s1['chord_point_uv'][0], 150. / 640., places=6)
+
+        # Optical-flow frame with 3 of 4 DIP joints valid stays eligible using only valid joints.
+        mask3 = [True] * 21
+        mask3[19] = False
+        s3, _ = self.logic.process(make_pkt(0.15, (120., 140., 160., 500.), valid_mask=mask3))
+        self.assertTrue(s3['selection_valid'])
+        self.assertAlmostEqual(s3['chord_point_uv'][0], 140. / 640., places=6)
+
+        # Optical-flow frame with only 2 of 4 DIP joints valid is rejected as unreliable.
+        mask2 = [True] * 21
+        mask2[15] = mask2[19] = False
+        s4, _ = self.logic.process(make_pkt(0.19, (120., 140., 160., 180.), valid_mask=mask2))
+        self.assertFalse(s4['selection_valid'])
+        self.assertEqual(s4['selection_reason'], 'left_hand_unreliable')
+
+    def test_selection_smoothing_dampens_jitter_and_resets_on_loss_or_track_change(self):
+        self.make_logic(chord_nodes=(8,), selection_smoothing=.60, selection_latch=False)
+        # First frame snaps immediately (no prior history).
+        s1, _ = self.frame(0.00, None, left_xy=(128., 240.))
+        self.assertAlmostEqual(s1['chord_point_uv'][0], 128. / 640., places=6)
+        # Single-frame spike to 228 px is damped to 0.6 * 228 + 0.4 * 128 = 188 px.
+        s2, _ = self.frame(0.04, None, left_xy=(228., 240.))
+        self.assertAlmostEqual(s2['chord_point_uv'][0], 188. / 640., places=6)
+        # Missing left hand resets smoothing state; reappearance snaps cleanly without old lag.
+        self.frame(0.08, None, left_xy=None)
+        s3, _ = self.frame(0.12, None, left_xy=(320., 240.))
+        self.assertAlmostEqual(s3['chord_point_uv'][0], 320. / 640., places=6)
+        # Track ID change also resets smoothing state immediately.
+        self.now = 0.16
+        p = packet(0.16, left=None, right=None)
+        p['mirrored'] = False
+        p['instrument'].update(homography_camera_to_instrument=self.H.tolist(),
+                               homography_instrument_to_camera=self.inv_H.tolist())
+        lh = make_hand_with_thumb('Left', (100., 300.), (90., 260.), tid=99, palm_dx=40., width=640, height=480, homography=self.H)
+        lh['landmarks_px'][8][:2] = [100., 240.]
+        lh['landmarks_instrument_uv'][8] = project([[100., 240.]], self.H)[0].tolist()
+        p['hands'] = [lh]
+        s4, _ = self.logic.process(p)
+        self.assertAlmostEqual(s4['chord_point_uv'][0], 100. / 640., places=6)
+
     def test_config_validation_rejects_invalid_new_fields(self):
         for bad in (dict(strum_detection_mode='magic'), dict(selection_release_s=0.),
                     dict(board_latch_hold_s=-.1), dict(relative_trigger_amp=0.),
-                    dict(relative_smoothing=1.5), dict(relative_full_speed=.5)):
+                    dict(relative_smoothing=1.5), dict(relative_full_speed=.5),
+                    dict(selection_smoothing=0.), dict(selection_smoothing=1.2),
+                    dict(selection_smoothing=True), dict(chord_nodes=[True]),
+                    dict(chord_nodes=8)):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     InteractionConfig(**bad)
@@ -306,6 +432,7 @@ class LatestFrameGrabberTests(unittest.TestCase):
 class LiveReplayRoundTripTests(unittest.TestCase):
     def test_new_live_configs_round_trip_through_recording_and_replay(self):
         config = InteractionConfig(
+            chord_nodes=(7, 11, 15, 19), selection_smoothing=.60,
             selection_latch=True, selection_release_s=.45, board_latch_hold_s=.50,
             strum_motion_space='image', strum_detection_mode='hybrid', downstroke_only=True,
             strum_gap_s=.15, adaptive_grace=True,
@@ -332,6 +459,7 @@ class LiveReplayRoundTripTests(unittest.TestCase):
             self.assertEqual(report['frames'], 8)
             replayed = list(json_lines(output))
             self.assertEqual(replayed[-1]['interaction']['strum_detection_mode'], 'hybrid')
+            self.assertEqual(replayed[-1]['interaction']['chord_nodes'], [7, 11, 15, 19])
 
 
 if __name__ == '__main__':

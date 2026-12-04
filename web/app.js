@@ -137,7 +137,7 @@ function chordMessage(data) {
   };
   const message = reason === 'dwelling'
     ? '候选 '+prettyNote(state.candidate_label)+' · 保持片刻 '+Math.round((state.selection_dwell_progress || 0)*100)+'%'
-    : messages[reason] || '等待左手食指选择';
+    : messages[reason] || '等待左手选音';
   return (state.selected_label ? '上次选择 · ' : '')+message;
 }
 

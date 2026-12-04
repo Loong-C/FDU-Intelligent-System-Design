@@ -19,6 +19,17 @@ NAMES = ['wrist'] + [f'{finger}_{joint}' for finger, joints in
 EDGES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
          (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
          (15, 16), (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)]
+_FINGER_MIRROR_PAIRS = (
+    (5, 17), (6, 18), (7, 19), (8, 20),
+    (9, 13), (10, 14), (11, 15), (12, 16),
+)
+
+
+def _palm_orientation(points):
+    """Signed 2D cross product (wrist->middle_mcp) x (index_mcp->pinky_mcp)."""
+    v_mid = points[2] - points[0]
+    v_across = points[3] - points[1]
+    return float(v_mid[0] * v_across[1] - v_mid[1] * v_across[0])
 
 
 class HandTracker:
@@ -47,6 +58,27 @@ class HandTracker:
         self.tracks.clear()
         if self.continuity is not None:
             self.continuity = HandContinuity(self.continuity.grace_s, confidence_min, handedness_min)
+
+    def _unflip_left_fingers(self, hand, previous_left):
+        """Restore mirrored 4-finger chains when a back-of-left-hand is misclassified as Right."""
+        cur = _palm_orientation(palm_points(hand, 'landmarks_normalized'))
+        if abs(cur) < 1e-6:
+            return
+        if previous_left is not None:
+            prev = _palm_orientation(previous_left[1])
+            inverted = abs(prev) >= 1e-6 and (cur * prev < 0)
+        else:
+            inverted = (cur < 0) == self.mirror
+        if not inverted:
+            return
+        for key in ('landmarks_px', 'landmarks_normalized', 'landmarks_world_m', 'landmark_xy_valid'):
+            seq = hand.get(key)
+            if seq is not None and len(seq) == 21:
+                swapped = list(seq)
+                for i, j in _FINGER_MIRROR_PAIRS:
+                    swapped[i], swapped[j] = swapped[j], swapped[i]
+                hand[key] = swapped
+        hand['landmarks_unflipped'] = True
 
     def _disambiguate_roles(self, hands, now):
         """Resolve back-of-hand handedness flips using recent tracks and clear spatial separation."""
@@ -81,6 +113,8 @@ class HandTracker:
                     hands[idx]['handedness'] = role
                     hands[idx]['handedness_score'] = max(float(hands[idx]['handedness_score']), self.handedness_min)
                     hands[idx]['handedness_disambiguated'] = True
+                    if role == 'Left':
+                        self._unflip_left_fingers(hands[idx], previous.get('Left'))
         elif len(hands) == 1 and previous:
             hand = hands[0]
             role = hand['handedness']
@@ -88,12 +122,17 @@ class HandTracker:
             if other not in previous:
                 return
             points = palm_points(hand, 'landmarks_normalized')
-            d_other = float(np.sqrt(np.mean(np.sum((points - previous[other][1])**2, axis=1))))
+            d_other = min(
+                float(np.sqrt(np.mean(np.sum((points - previous[other][1])**2, axis=1)))),
+                float(np.sqrt(np.mean(np.sum((points[[0, 3, 2, 1]] - previous[other][1])**2, axis=1)))),
+            )
             d_own = float(np.sqrt(np.mean(np.sum((points - previous[role][1])**2, axis=1)))) if role in previous else float('inf')
             if d_other < .07 and d_own > .18:
                 hand['handedness'] = other
                 hand['handedness_score'] = max(float(hand['handedness_score']), self.handedness_min)
                 hand['handedness_disambiguated'] = True
+                if other == 'Left':
+                    self._unflip_left_fingers(hand, previous.get('Left'))
 
     def _assign_track_ids(self, hands, now):
         # Anatomical role and palm geometry must agree. Retire the ID on an ambiguous crossing.
